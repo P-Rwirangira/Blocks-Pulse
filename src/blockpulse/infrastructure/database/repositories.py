@@ -736,18 +736,33 @@ class BinanceKlineRepository:
         self.session = session
 
     async def add_many(self, klines: Sequence[BinanceKline]) -> int:
+        if not klines:
+            return 0
+        symbols = {kline.symbol for kline in klines}
+        intervals = {kline.interval for kline in klines}
+        if len(symbols) != 1 or len(intervals) != 1:
+            raise ValueError("a Binance kline page must contain one symbol and interval")
+        symbol = next(iter(symbols))
+        interval = next(iter(intervals))
+        open_times = [kline.open_time for kline in klines]
+        existing = set(
+            await self.session.scalars(
+                select(BinanceKlineRow.open_time).where(
+                    BinanceKlineRow.symbol == symbol,
+                    BinanceKlineRow.interval == interval,
+                    BinanceKlineRow.open_time.in_(open_times),
+                )
+            )
+        )
         inserted = 0
         for kline in klines:
-            identity = {
-                "symbol": kline.symbol,
-                "interval": kline.interval,
-                "open_time": kline.open_time,
-            }
-            if await self.session.get(BinanceKlineRow, identity) is not None:
+            if kline.open_time in existing:
                 continue
             self.session.add(
                 BinanceKlineRow(
-                    **identity,
+                    symbol=kline.symbol,
+                    interval=kline.interval,
+                    open_time=kline.open_time,
                     close_time=kline.close_time,
                     open_price=kline.open_price,
                     high_price=kline.high_price,
@@ -772,6 +787,15 @@ class BinanceKlineRepository:
             select(BinanceKlineRow.open_time)
             .where(BinanceKlineRow.symbol == symbol, BinanceKlineRow.interval == interval)
             .order_by(BinanceKlineRow.open_time.desc())
+            .limit(1)
+        )
+        return result
+
+    async def earliest_open_time(self, symbol: str, interval: str) -> datetime | None:
+        result = await self.session.scalar(
+            select(BinanceKlineRow.open_time)
+            .where(BinanceKlineRow.symbol == symbol, BinanceKlineRow.interval == interval)
+            .order_by(BinanceKlineRow.open_time.asc())
             .limit(1)
         )
         return result

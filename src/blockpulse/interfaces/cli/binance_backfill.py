@@ -29,7 +29,19 @@ async def backfill_symbol(
     limit: int,
 ) -> tuple[int, int]:
     current = await repository.latest_open_time(symbol, interval)
-    next_start = max(start_time, current + interval_delta(interval)) if current else start_time
+    earliest = await repository.earliest_open_time(symbol, interval)
+    # SQLite returns timestamp columns without timezone metadata even though
+    # Binance and the domain model use UTC-aware datetimes.
+    if current is not None and current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    if earliest is not None and earliest.tzinfo is None:
+        earliest = earliest.replace(tzinfo=UTC)
+    # A newer sample must not prevent filling an older requested window.
+    next_start = (
+        max(start_time, current + interval_delta(interval))
+        if current and earliest and earliest <= start_time
+        else start_time
+    )
     inserted = 0
     pages = 0
     step = interval_delta(interval)
