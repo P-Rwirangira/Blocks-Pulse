@@ -1,8 +1,8 @@
 """Stable domain objects used across adapters and application services."""
 
 from datetime import datetime
-from typing import Any
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -90,6 +90,18 @@ class BinanceKline(BaseModel):
     collected_at: datetime
     source: str = "binance_spot_rest"
     raw_payload: list[Any]
+
+
+class QuarantinedKline(BaseModel):
+    """One rejected Binance kline row preserved with its rejection reason."""
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str = Field(min_length=1)
+    interval: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    raw_payload: list[Any]
+    received_at: datetime
 
 
 class ReorgSignal(BaseModel):

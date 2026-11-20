@@ -1,27 +1,35 @@
 """SQLAlchemy persistence for Phase 1 observations."""
 
+import json
 from collections.abc import Sequence
 from datetime import datetime
 from hashlib import sha256
 
 from sqlalchemy import BIGINT, JSON, DateTime, Float, Integer, String, select
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from blockpulse.chain_health.application.quality import ObservationQualityReport
 from blockpulse.domain.models import (
-    AnomalyScore,
     AIInteractionAudit,
+    AnomalyScore,
     BinanceKline,
     FeatureSnapshot,
     HealthMetric,
+    HistoricalBlock,
     Incident,
     IncidentEvidence,
     IncidentStatusChange,
-    HistoricalBlock,
     ModelEvaluation,
+    QuarantinedKline,
     RpcObservation,
 )
-from blockpulse.chain_health.application.quality import ObservationQualityReport
+from blockpulse.shared.time import ensure_utc
 
 
 class Base(DeclarativeBase):
@@ -101,6 +109,30 @@ class BinanceKlineRow(Base):
     collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     source: Mapped[str] = mapped_column(String(40), index=True)
     raw_payload: Mapped[list] = mapped_column(JSON)
+
+
+class CollectionCursorRow(Base):
+    """Watermark cursor for one continuously collected symbol and interval."""
+
+    __tablename__ = "collection_cursors"
+
+    symbol: Mapped[str] = mapped_column(String(30), primary_key=True)
+    interval: Mapped[str] = mapped_column(String(10), primary_key=True)
+    watermark_open_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class QuarantinedKlineRow(Base):
+    """A rejected Binance kline row preserved with its rejection reason."""
+
+    __tablename__ = "quarantined_klines"
+
+    quarantine_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(30), index=True)
+    interval: Mapped[str] = mapped_column(String(10), index=True)
+    reason: Mapped[str] = mapped_column(String(40), index=True)
+    raw_payload: Mapped[list] = mapped_column(JSON)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class HealthMetricRow(Base):
@@ -789,7 +821,7 @@ class BinanceKlineRepository:
             .order_by(BinanceKlineRow.open_time.desc())
             .limit(1)
         )
-        return result
+        return ensure_utc(result) if result is not None else None
 
     async def earliest_open_time(self, symbol: str, interval: str) -> datetime | None:
         result = await self.session.scalar(
@@ -798,7 +830,7 @@ class BinanceKlineRepository:
             .order_by(BinanceKlineRow.open_time.asc())
             .limit(1)
         )
-        return result
+        return ensure_utc(result) if result is not None else None
 
     async def recent(self, symbol: str, interval: str, limit: int = 500) -> list[BinanceKlineRow]:
         result = await self.session.scalars(
@@ -808,6 +840,89 @@ class BinanceKlineRepository:
             .limit(limit)
         )
         return list(result)
+
+
+def quarantined_kline_id(item: QuarantinedKline) -> str:
+    """Build a stable identity for one quarantined source row and reason."""
+
+    payload = json.dumps(item.raw_payload, separators=(",", ":"), default=str)
+    value = "|".join([item.symbol, item.interval, item.reason, payload])
+    return sha256(value.encode("utf-8")).hexdigest()
+
+
+class CollectionCursorRepository:
+    """Repository for monotonic Binance collection watermarks."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def get(self, symbol: str, interval: str) -> datetime | None:
+        """Return the last completely collected candle open time, if any."""
+
+        row = await self.session.get(
+            CollectionCursorRow, {"symbol": symbol, "interval": interval}
+        )
+        return ensure_utc(row.watermark_open_time) if row is not None else None
+
+    async def advance(
+        self,
+        symbol: str,
+        interval: str,
+        watermark_open_time: datetime,
+        *,
+        updated_at: datetime,
+    ) -> datetime:
+        """Move the watermark forward (never backward) and return its new value."""
+
+        watermark = ensure_utc(watermark_open_time)
+        row = await self.session.get(
+            CollectionCursorRow, {"symbol": symbol, "interval": interval}
+        )
+        if row is None:
+            self.session.add(
+                CollectionCursorRow(
+                    symbol=symbol,
+                    interval=interval,
+                    watermark_open_time=watermark,
+                    updated_at=ensure_utc(updated_at),
+                )
+            )
+            current = watermark
+        else:
+            current = max(ensure_utc(row.watermark_open_time), watermark)
+            row.watermark_open_time = current
+            row.updated_at = ensure_utc(updated_at)
+        await self.session.commit()
+        return current
+
+
+class QuarantinedKlineRepository:
+    """Repository for rejected Binance rows kept for inspection."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def add_many(self, items: Sequence[QuarantinedKline]) -> int:
+        """Insert quarantined rows, ignoring deterministic duplicates."""
+
+        inserted = 0
+        for item in items:
+            key = quarantined_kline_id(item)
+            if await self.session.get(QuarantinedKlineRow, key) is not None:
+                continue
+            self.session.add(
+                QuarantinedKlineRow(
+                    quarantine_id=key,
+                    symbol=item.symbol,
+                    interval=item.interval,
+                    reason=item.reason,
+                    raw_payload=item.raw_payload,
+                    received_at=ensure_utc(item.received_at),
+                )
+            )
+            inserted += 1
+        await self.session.commit()
+        return inserted
 
 
 class Database:
