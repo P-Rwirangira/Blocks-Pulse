@@ -13,5 +13,5 @@ __pycache__/
 tmp/
 
 # Local-only commit history helpers; do not track or push
-docs/COMMIT_RULES.md
-scripts/commit-next-day.ps1
+# docs/COMMIT_RULES.md
+# scripts/commit-next-day.ps1
