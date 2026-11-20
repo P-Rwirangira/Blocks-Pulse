@@ -8,15 +8,9 @@ from datetime import UTC, date, datetime, timedelta
 from blockpulse.infrastructure.config.settings import get_settings
 from blockpulse.infrastructure.database.repositories import BinanceKlineRepository, Database
 from blockpulse.market_data.adapters.binance.spot import BinanceSpotClient
+from blockpulse.shared.time import ensure_utc, interval_delta
 
-
-def interval_delta(interval: str) -> timedelta:
-    """Translate the supported Binance interval notation into a cursor step."""
-
-    units = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
-    if len(interval) < 2 or interval[-1] not in units or not interval[:-1].isdigit():
-        raise ValueError(f"unsupported Binance interval: {interval}")
-    return timedelta(**{units[interval[-1]]: int(interval[:-1])})
+__all__ = ["backfill_symbol", "interval_delta", "main", "run"]
 
 
 async def backfill_symbol(
@@ -28,14 +22,12 @@ async def backfill_symbol(
     end_time: datetime,
     limit: int,
 ) -> tuple[int, int]:
-    current = await repository.latest_open_time(symbol, interval)
-    earliest = await repository.earliest_open_time(symbol, interval)
+    current_raw = await repository.latest_open_time(symbol, interval)
+    earliest_raw = await repository.earliest_open_time(symbol, interval)
     # SQLite returns timestamp columns without timezone metadata even though
     # Binance and the domain model use UTC-aware datetimes.
-    if current is not None and current.tzinfo is None:
-        current = current.replace(tzinfo=UTC)
-    if earliest is not None and earliest.tzinfo is None:
-        earliest = earliest.replace(tzinfo=UTC)
+    current = ensure_utc(current_raw) if current_raw is not None else None
+    earliest = ensure_utc(earliest_raw) if earliest_raw is not None else None
     # A newer sample must not prevent filling an older requested window.
     next_start = (
         max(start_time, current + interval_delta(interval))
@@ -76,7 +68,9 @@ async def run(symbols: list[str], interval: str, start_time: datetime, end_time:
                     end_time,
                     settings.binance_kline_limit,
                 )
-                print(f"symbol={symbol.upper()} interval={interval} pages={pages} inserted={inserted}")
+                print(
+                    f"symbol={symbol.upper()} interval={interval} pages={pages} inserted={inserted}"
+                )
         return 0
     finally:
         await database.close()
