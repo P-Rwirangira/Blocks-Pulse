@@ -3,8 +3,9 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
 
-from blockpulse.domain.models import QuarantinedKline
+from blockpulse.domain.models import BinanceKline, QuarantinedKline
 from blockpulse.infrastructure.database.repositories import (
+    BinanceKlineRepository,
     CollectionCursorRepository,
     Database,
     QuarantinedKlineRepository,
@@ -99,6 +100,133 @@ def test_quarantine_reason_changes_identity() -> None:
                 repository = QuarantinedKlineRepository(session)
                 assert await repository.add_many([base]) == 1
                 assert await repository.add_many([other]) == 1
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def _kline(
+    open_time: datetime,
+    *,
+    collected_at: datetime,
+    close_price: float = 2050.0,
+    volume: float = 12.5,
+) -> BinanceKline:
+    return BinanceKline(
+        symbol="ETHUSDT",
+        interval="1h",
+        open_time=open_time,
+        close_time=open_time + timedelta(hours=1) - timedelta(milliseconds=1),
+        open_price=2000.0,
+        high_price=2100.0,
+        low_price=1900.0,
+        close_price=close_price,
+        volume=volume,
+        quote_volume=25000.0,
+        trade_count=42,
+        taker_buy_volume=6.2,
+        taker_buy_quote_volume=12400.0,
+        collected_at=collected_at,
+        raw_payload=[int(open_time.timestamp() * 1000)],
+    )
+
+
+OPEN = datetime(2026, 11, 18, 0, tzinfo=UTC)
+DURING = datetime(2026, 11, 18, 0, 30, tzinfo=UTC)
+AFTER_CLOSE = datetime(2026, 11, 18, 1, 0, 5, tzinfo=UTC)
+
+
+def test_upsert_inserts_then_refreshes_forming_candle() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                repository = BinanceKlineRepository(session)
+                first = await repository.upsert_many([_kline(OPEN, collected_at=DURING)])
+                assert (first.inserted, first.updated, first.skipped_final) == (1, 0, 0)
+
+                refreshed = _kline(OPEN, collected_at=AFTER_CLOSE, close_price=2099.0, volume=99.0)
+                second = await repository.upsert_many([refreshed])
+                assert (second.inserted, second.updated, second.skipped_final) == (0, 1, 0)
+
+                rows = await repository.recent("ETHUSDT", "1h", limit=10)
+                assert len(rows) == 1
+                assert rows[0].close_price == 2099.0
+                assert rows[0].volume == 99.0
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_upsert_never_rewrites_final_candle() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                repository = BinanceKlineRepository(session)
+                await repository.upsert_many([_kline(OPEN, collected_at=DURING)])
+                await repository.upsert_many(
+                    [_kline(OPEN, collected_at=AFTER_CLOSE, close_price=2099.0)]
+                )
+
+                late = _kline(
+                    OPEN,
+                    collected_at=datetime(2026, 11, 18, 2, tzinfo=UTC),
+                    close_price=1500.0,
+                    volume=1.0,
+                )
+                result = await repository.upsert_many([late])
+                assert (result.inserted, result.updated, result.skipped_final) == (0, 0, 1)
+
+                rows = await repository.recent("ETHUSDT", "1h", limit=10)
+                assert rows[0].close_price == 2099.0
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_upsert_rejects_mixed_page_and_handles_empty() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                repository = BinanceKlineRepository(session)
+                empty = await repository.upsert_many([])
+                assert empty.written == 0
+                other = _kline(OPEN, collected_at=DURING).model_copy(update={"symbol": "BTCUSDT"})
+                try:
+                    await repository.upsert_many([_kline(OPEN, collected_at=DURING), other])
+                    raise AssertionError("mixed-symbol page must be rejected")
+                except ValueError as exc:
+                    assert "one symbol and interval" in str(exc)
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_upserts_do_not_lose_the_batch(tmp_path) -> None:
+    async def scenario() -> None:
+        database = Database(f"sqlite+aiosqlite:///{tmp_path / 'race.db'}")
+        await database.create_schema()
+        try:
+            async def write(close_price: float) -> None:
+                async with database.sessions() as session:
+                    await BinanceKlineRepository(session).upsert_many(
+                        [_kline(OPEN, collected_at=DURING, close_price=close_price)]
+                    )
+
+            await asyncio.gather(write(2050.0), write(2060.0))
+            async with database.sessions() as session:
+                rows = await BinanceKlineRepository(session).recent("ETHUSDT", "1h", limit=10)
+                assert len(rows) == 1
+                assert rows[0].close_price in {2050.0, 2060.0}
         finally:
             await database.close()
 

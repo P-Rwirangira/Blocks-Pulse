@@ -2,10 +2,13 @@
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 
 from sqlalchemy import BIGINT, JSON, DateTime, Float, Integer, String, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -761,58 +764,127 @@ class AIInteractionAuditRepository:
         return list(result)
 
 
+@dataclass(frozen=True)
+class KlineUpsertResult:
+    """Outcome counts for one Binance kline upsert batch."""
+
+    inserted: int = 0
+    updated: int = 0
+    skipped_final: int = 0
+
+    @property
+    def written(self) -> int:
+        """Rows inserted or refreshed by the upsert."""
+
+        return self.inserted + self.updated
+
+
+_UPSERT_UPDATE_FIELDS = (
+    "close_time",
+    "open_price",
+    "high_price",
+    "low_price",
+    "close_price",
+    "volume",
+    "quote_volume",
+    "trade_count",
+    "taker_buy_volume",
+    "taker_buy_quote_volume",
+    "collected_at",
+    "source",
+    "raw_payload",
+)
+
+
 class BinanceKlineRepository:
     """Repository for idempotent Binance candle persistence and cursors."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def add_many(self, klines: Sequence[BinanceKline]) -> int:
+    async def upsert_many(self, klines: Sequence[BinanceKline]) -> KlineUpsertResult:
+        """Insert candles, refresh still-forming ones, never rewrite final ones.
+
+        A stored row counts as final when it was collected after its candle
+        closed (``collected_at > close_time``); the database-level
+        ``ON CONFLICT DO UPDATE ... WHERE`` clause enforces this even when
+        two writers race the same page.
+        """
+
         if not klines:
-            return 0
+            return KlineUpsertResult()
         symbols = {kline.symbol for kline in klines}
         intervals = {kline.interval for kline in klines}
         if len(symbols) != 1 or len(intervals) != 1:
             raise ValueError("a Binance kline page must contain one symbol and interval")
         symbol = next(iter(symbols))
         interval = next(iter(intervals))
-        open_times = [kline.open_time for kline in klines]
-        existing = set(
-            await self.session.scalars(
-                select(BinanceKlineRow.open_time).where(
-                    BinanceKlineRow.symbol == symbol,
-                    BinanceKlineRow.interval == interval,
-                    BinanceKlineRow.open_time.in_(open_times),
-                )
+
+        existing_rows = await self.session.scalars(
+            select(BinanceKlineRow).where(
+                BinanceKlineRow.symbol == symbol,
+                BinanceKlineRow.interval == interval,
+                BinanceKlineRow.open_time.in_([kline.open_time for kline in klines]),
             )
         )
-        inserted = 0
+        existing = {ensure_utc(row.open_time): row for row in existing_rows}
+        inserted = updated = skipped_final = 0
         for kline in klines:
-            if kline.open_time in existing:
-                continue
-            self.session.add(
-                BinanceKlineRow(
-                    symbol=kline.symbol,
-                    interval=kline.interval,
-                    open_time=kline.open_time,
-                    close_time=kline.close_time,
-                    open_price=kline.open_price,
-                    high_price=kline.high_price,
-                    low_price=kline.low_price,
-                    close_price=kline.close_price,
-                    volume=kline.volume,
-                    quote_volume=kline.quote_volume,
-                    trade_count=kline.trade_count,
-                    taker_buy_volume=kline.taker_buy_volume,
-                    taker_buy_quote_volume=kline.taker_buy_quote_volume,
-                    collected_at=kline.collected_at,
-                    source=kline.source,
-                    raw_payload=kline.raw_payload,
-                )
-            )
-            inserted += 1
+            row = existing.get(ensure_utc(kline.open_time))
+            if row is None:
+                inserted += 1
+            elif ensure_utc(row.collected_at) > ensure_utc(row.close_time):
+                skipped_final += 1
+            else:
+                updated += 1
+
+        values = [
+            {
+                "symbol": kline.symbol,
+                "interval": kline.interval,
+                "open_time": kline.open_time,
+                "close_time": kline.close_time,
+                "open_price": kline.open_price,
+                "high_price": kline.high_price,
+                "low_price": kline.low_price,
+                "close_price": kline.close_price,
+                "volume": kline.volume,
+                "quote_volume": kline.quote_volume,
+                "trade_count": kline.trade_count,
+                "taker_buy_volume": kline.taker_buy_volume,
+                "taker_buy_quote_volume": kline.taker_buy_quote_volume,
+                "collected_at": kline.collected_at,
+                "source": kline.source,
+                "raw_payload": kline.raw_payload,
+            }
+            for kline in klines
+        ]
+        insert_stmt = self._dialect_insert()(BinanceKlineRow).values(values)
+        stmt = insert_stmt.on_conflict_do_update(
+            index_elements=["symbol", "interval", "open_time"],
+            set_={name: getattr(insert_stmt.excluded, name) for name in _UPSERT_UPDATE_FIELDS},
+            where=BinanceKlineRow.collected_at <= BinanceKlineRow.close_time,
+        )
+        await self.session.execute(stmt)
         await self.session.commit()
-        return inserted
+        return KlineUpsertResult(inserted=inserted, updated=updated, skipped_final=skipped_final)
+
+    def _dialect_insert(self):
+        """Return the Core insert factory matching the session's dialect."""
+
+        bind = self.session.bind
+        dialect_name = bind.dialect.name if bind is not None else "sqlite"
+        if dialect_name == "postgresql":
+            return postgresql_insert
+        if dialect_name == "sqlite":
+            return sqlite_insert
+        raise RuntimeError(f"unsupported database dialect for kline upsert: {dialect_name}")
+
+    async def add_many(self, klines: Sequence[BinanceKline]) -> int:
+        """Compatibility wrapper returning the number of rows written."""
+
+        result = await self.upsert_many(klines)
+        return result.written
 
     async def latest_open_time(self, symbol: str, interval: str) -> datetime | None:
         result = await self.session.scalar(
