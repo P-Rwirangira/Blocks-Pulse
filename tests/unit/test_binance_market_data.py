@@ -176,3 +176,89 @@ def test_client_rejects_non_list_payload() -> None:
             await client.aclose()
 
     asyncio.run(scenario())
+
+
+def _valid_row(**overrides) -> list:
+    row = [
+        1_700_000_000_000,
+        "2000.0",
+        "2100.0",
+        "1900.0",
+        "2050.0",
+        "12.5",
+        1_700_003_599_999,
+        "25000.0",
+        42,
+        "6.2",
+        "12400.0",
+        "0",
+    ]
+    indexes = {
+        "open_time": 0,
+        "open": 1,
+        "high": 2,
+        "low": 3,
+        "close": 4,
+        "volume": 5,
+        "close_time": 6,
+        "quote_volume": 7,
+        "trades": 8,
+    }
+    for key, value in overrides.items():
+        row[indexes[key]] = value
+    return row
+
+
+def test_klines_page_quarantines_invalid_rows_and_keeps_valid() -> None:
+    async def scenario() -> None:
+        bad_ohlc = _valid_row(
+            open_time=1_700_003_600_000, close_time=1_700_007_199_999, high="1950.0"
+        )
+        bad_number = _valid_row(
+            open_time=1_700_007_200_000, close_time=1_700_010_799_999, volume="not-a-number"
+        )
+        short_row = [1_700_010_800_000, "2000.0"]
+        negative = _valid_row(
+            open_time=1_700_010_800_000, close_time=1_700_014_399_999, trades=-1
+        )
+        payload = [_valid_row(), bad_ohlc, bad_number, short_row, negative]
+        client, _, _ = _retry_harness([httpx.Response(200, json=payload)])
+        try:
+            page = await client.klines_page("ethusdt", "1h", START, END)
+            assert [kline.symbol for kline in page.accepted] == ["ETHUSDT"]
+            assert [item.reason for item in page.quarantined] == [
+                "invalid_ohlc",
+                "invalid_number",
+                "malformed_row",
+                "invalid_value",
+            ]
+            assert page.quarantined[2].raw_payload == short_row
+            assert all(item.symbol == "ETHUSDT" for item in page.quarantined)
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_klines_returns_only_accepted_rows() -> None:
+    async def scenario() -> None:
+        payload = [_valid_row(), _valid_row(open="99999.0")]
+        client, _, _ = _retry_harness([httpx.Response(200, json=payload)])
+        try:
+            rows = await client.klines("ETHUSDT", "1h", START, END)
+            assert len(rows) == 1
+            assert rows[0].open_price == 2000.0
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_normalize_rejects_bool_and_bad_close_time() -> None:
+    collected_at = datetime.now(UTC)
+    with pytest.raises(BinanceMarketDataError):
+        BinanceSpotClient._normalize(_valid_row(open_time=True), "ETHUSDT", "1h", collected_at)
+    with pytest.raises(BinanceMarketDataError):
+        BinanceSpotClient._normalize(
+            _valid_row(close_time=1_700_000_000_000), "ETHUSDT", "1h", collected_at
+        )

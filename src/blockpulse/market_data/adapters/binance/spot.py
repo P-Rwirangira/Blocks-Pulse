@@ -3,12 +3,14 @@
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
-from blockpulse.domain.models import BinanceKline
+from blockpulse.domain.models import BinanceKline, QuarantinedKline
 
 
 class BinanceMarketDataError(RuntimeError):
@@ -17,6 +19,22 @@ class BinanceMarketDataError(RuntimeError):
 
 class BinanceRateLimitError(BinanceMarketDataError):
     """Raised when Binance signals an IP ban (HTTP 418); retrying immediately is unsafe."""
+
+
+class _InvalidKlineRow(BinanceMarketDataError):
+    """One source row failed validation and must be quarantined, not fatal."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class KlinePage:
+    """One fetched page split into accepted candles and quarantined rows."""
+
+    accepted: list[BinanceKline]
+    quarantined: list[QuarantinedKline]
 
 
 SleepFn = Callable[[float], Awaitable[None]]
@@ -67,7 +85,58 @@ class BinanceSpotClient:
         end_time: datetime,
         limit: int = 1_000,
     ) -> list[BinanceKline]:
-        """Fetch one bounded, chronologically ordered kline page."""
+        """Fetch one bounded klines page, returning only the accepted rows.
+
+        Invalid rows are excluded (see :meth:`klines_page` to also receive
+        them for quarantine); one malformed row no longer fails the page.
+        """
+
+        page = await self.klines_page(symbol, interval, start_time, end_time, limit)
+        return page.accepted
+
+    async def klines_page(
+        self,
+        symbol: str,
+        interval: str,
+        start_time: datetime,
+        end_time: datetime,
+        limit: int = 1_000,
+    ) -> KlinePage:
+        """Fetch one page, splitting valid candles from quarantined rows."""
+
+        normalized_symbol, params = self._request_params(
+            symbol, interval, start_time, end_time, limit
+        )
+        payload = await self._get_json(f"{self.base_url}/api/v3/klines", params)
+        if not isinstance(payload, list):
+            raise BinanceMarketDataError("Binance klines response was not a list")
+        collected_at = datetime.now(UTC)
+        accepted: list[BinanceKline] = []
+        quarantined: list[QuarantinedKline] = []
+        for row in payload:
+            try:
+                accepted.append(self._normalize(row, normalized_symbol, interval, collected_at))
+            except _InvalidKlineRow as exc:
+                quarantined.append(
+                    QuarantinedKline(
+                        symbol=normalized_symbol,
+                        interval=interval,
+                        reason=exc.reason,
+                        raw_payload=row if isinstance(row, list) else [row],
+                        received_at=collected_at,
+                    )
+                )
+        return KlinePage(accepted=accepted, quarantined=quarantined)
+
+    @staticmethod
+    def _request_params(
+        symbol: str,
+        interval: str,
+        start_time: datetime,
+        end_time: datetime,
+        limit: int,
+    ) -> tuple[str, dict[str, Any]]:
+        """Validate fetch boundaries and build Binance query parameters."""
 
         if start_time.tzinfo is None or end_time.tzinfo is None:
             raise ValueError("Binance kline boundaries must be timezone-aware")
@@ -85,11 +154,7 @@ class BinanceSpotClient:
             "endTime": int(end_time.timestamp() * 1000),
             "limit": limit,
         }
-        payload = await self._get_json(f"{self.base_url}/api/v3/klines", params)
-        if not isinstance(payload, list):
-            raise BinanceMarketDataError("Binance klines response was not a list")
-        collected_at = datetime.now(UTC)
-        return [self._normalize(row, normalized_symbol, interval, collected_at) for row in payload]
+        return normalized_symbol, params
 
     async def _get_json(self, url: str, params: dict[str, Any]) -> Any:
         """GET JSON with bounded retries for transient failures.
@@ -161,34 +226,78 @@ class BinanceSpotClient:
 
     @staticmethod
     def _normalize(row: Any, symbol: str, interval: str, collected_at: datetime) -> BinanceKline:
+        """Normalize one raw row, raising :class:`_InvalidKlineRow` with a reason."""
+
         if not isinstance(row, list) or len(row) < 12:
-            raise BinanceMarketDataError("Binance kline row is incomplete")
+            raise _InvalidKlineRow("malformed_row", "Binance kline row is incomplete")
 
         def timestamp(value: Any) -> datetime:
-            if not isinstance(value, (int, float)):
-                raise BinanceMarketDataError("Binance kline timestamp is invalid")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise _InvalidKlineRow("invalid_timestamp", "Binance kline timestamp is invalid")
             return datetime.fromtimestamp(value / 1000, tz=UTC)
 
         def number(value: Any) -> float:
+            if isinstance(value, bool):
+                raise _InvalidKlineRow("invalid_number", "Binance kline numeric field is invalid")
             try:
                 return float(value)
             except (TypeError, ValueError) as exc:
-                raise BinanceMarketDataError("Binance kline numeric field is invalid") from exc
+                raise _InvalidKlineRow(
+                    "invalid_number", "Binance kline numeric field is invalid"
+                ) from exc
 
-        return BinanceKline(
-            symbol=symbol,
-            interval=interval,
-            open_time=timestamp(row[0]),
-            close_time=timestamp(row[6]),
-            open_price=number(row[1]),
-            high_price=number(row[2]),
-            low_price=number(row[3]),
-            close_price=number(row[4]),
-            volume=number(row[5]),
-            quote_volume=number(row[7]),
-            trade_count=int(row[8]),
-            taker_buy_volume=number(row[9]),
-            taker_buy_quote_volume=number(row[10]),
-            collected_at=collected_at,
-            raw_payload=row,
-        )
+        def trade_count(value: Any) -> int:
+            if isinstance(value, bool):
+                raise _InvalidKlineRow("invalid_trade_count", "Binance trade count is invalid")
+            try:
+                return int(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise _InvalidKlineRow(
+                    "invalid_trade_count", "Binance trade count is invalid"
+                ) from exc
+
+        open_time = timestamp(row[0])
+        close_time = timestamp(row[6])
+        open_price = number(row[1])
+        high_price = number(row[2])
+        low_price = number(row[3])
+        close_price = number(row[4])
+        volume = number(row[5])
+        quote_volume = number(row[7])
+        trades = trade_count(row[8])
+        taker_buy_volume = number(row[9])
+        taker_buy_quote_volume = number(row[10])
+
+        if close_time <= open_time:
+            raise _InvalidKlineRow("invalid_close_time", "Binance kline close precedes open")
+        if high_price < low_price or not low_price <= open_price <= high_price:
+            raise _InvalidKlineRow("invalid_ohlc", "Binance kline open outside high-low range")
+        if not low_price <= close_price <= high_price:
+            raise _InvalidKlineRow("invalid_ohlc", "Binance kline close outside high-low range")
+        values = [open_price, high_price, low_price, close_price, volume, quote_volume]
+        negative = trades < 0 or taker_buy_volume < 0 or taker_buy_quote_volume < 0
+        if negative or any(item < 0 for item in values):
+            raise _InvalidKlineRow("invalid_value", "Binance kline has a negative field")
+
+        try:
+            return BinanceKline(
+                symbol=symbol,
+                interval=interval,
+                open_time=open_time,
+                close_time=close_time,
+                open_price=open_price,
+                high_price=high_price,
+                low_price=low_price,
+                close_price=close_price,
+                volume=volume,
+                quote_volume=quote_volume,
+                trade_count=trades,
+                taker_buy_volume=taker_buy_volume,
+                taker_buy_quote_volume=taker_buy_quote_volume,
+                collected_at=collected_at,
+                raw_payload=row,
+            )
+        except ValidationError as exc:
+            raise _InvalidKlineRow(
+                "invalid_value", "Binance kline failed domain validation"
+            ) from exc
