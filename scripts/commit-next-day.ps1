@@ -24,10 +24,12 @@ $randomHour = Get-Random -Minimum 0 -Maximum 24
 $randomMinute = Get-Random -Minimum 0 -Maximum 60
 $randomSecond = Get-Random -Minimum 0 -Maximum 60
 $candidate = [DateTimeOffset]::new($nextDate.Year, $nextDate.Month, $nextDate.Day, $randomHour, $randomMinute, $randomSecond, $latest.Offset)
-$candidate = if ($DayOffset -eq 0 -and $candidate -le $latest) {
-    $latest.AddSeconds((Get-Random -Minimum 1 -Maximum 3601))
-} else {
-    $candidate
+if ($DayOffset -eq 0) {
+    # Same-day sequencing: advance 1-90 minutes, capped at end of day.
+    $candidate = $latest.AddSeconds((Get-Random -Minimum 60 -Maximum 5401))
+    $dayEnd = [DateTimeOffset]::new($latest.Date.AddDays(1), $latest.Offset).AddSeconds(-1)
+    if ($candidate -gt $dayEnd) { $candidate = $dayEnd }
+    if ($candidate -le $latest) { $candidate = $latest.AddSeconds(1) }
 }
 $next = if ($candidate -gt $now) { $now } else { $candidate }
 $nextIso = $next.ToString("yyyy-MM-dd'T'HH:mm:sszzz")

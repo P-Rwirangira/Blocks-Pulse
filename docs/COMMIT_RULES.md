@@ -34,7 +34,7 @@ macOS/Linux (bash; requires `python3`, or `.venv/bin/python` in the repo root, f
 ./scripts/commit-next-day.sh -m "docs: Add commit rules" -- docs/COMMIT_RULES.md scripts/commit-next-day.sh AGENTS.md
 ```
 
-Use `--day-offset 0` (`-d 0`) to place several commits on the same day; with the default offset of 1, once the history reaches today the date is capped at the current time, so same-day commits need `-d 0`.
+Use `--day-offset 0` (`-d 0`) to place several commits on the same day: each same-day commit advances 1–90 minutes from the previous one, capped at the end of that day so same-day commits never spill into the next day. The current convention is up to eight commits per day — `-d 1` (the default) for the first commit of a day, then `-d 0` for the rest. With the default offset of 1, once the history reaches today the date is capped at the current time, so same-day commits need `-d 0`.
 
 The command:
 

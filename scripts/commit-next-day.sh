@@ -73,8 +73,15 @@ candidate = datetime.combine(
     minutes=random.randrange(60),
     seconds=random.randrange(60),
 )
-if day_offset == 0 and candidate <= latest:
-    candidate = latest + timedelta(seconds=random.randint(1, 3600))
+if day_offset == 0:
+    # Same-day sequencing: advance 1-90 minutes from the latest commit,
+    # capped at the end of that day so same-day commits never spill over.
+    candidate = latest + timedelta(seconds=random.randint(60, 5400))
+    day_end = datetime.combine(latest.date(), datetime.max.time(), tzinfo=latest.tzinfo)
+    if candidate > day_end:
+        candidate = day_end
+    if candidate <= latest:
+        candidate = latest + timedelta(seconds=1)
 now = datetime.now(timezone.utc)
 if candidate > now:
     candidate = now
