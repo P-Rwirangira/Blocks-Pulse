@@ -8,6 +8,8 @@
     {"id": 1, "type": "timeseries", "title": "Binance Candles Collected", "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}, "targets": [{"expr": "sum by (symbol, interval) (rate(blockpulse_binance_klines_total[15m]))", "legendFormat": "{{symbol}} {{interval}}", "refId": "A"}]},
     {"id": 4, "type": "timeseries", "title": "Binance Collection Failures", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}, "targets": [{"expr": "rate(blockpulse_binance_collection_failures_total[15m])", "legendFormat": "failures", "refId": "A"}]},
     {"id": 2, "type": "timeseries", "title": "Collection Cycles", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}, "targets": [{"expr": "rate(blockpulse_collection_cycles_total[15m])", "legendFormat": "cycles", "refId": "A"}]},
-    {"id": 3, "type": "timeseries", "title": "Collection Duration", "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8}, "targets": [{"expr": "histogram_quantile(0.95, rate(blockpulse_collection_duration_seconds_bucket[15m]))", "legendFormat": "p95 duration", "refId": "A"}]}
+    {"id": 3, "type": "timeseries", "title": "Collection Duration", "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8}, "targets": [{"expr": "histogram_quantile(0.95, rate(blockpulse_collection_duration_seconds_bucket[15m]))", "legendFormat": "p95 duration", "refId": "A"}]},
+    {"id": 5, "type": "timeseries", "title": "Freshness Lag", "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16}, "targets": [{"expr": "blockpulse_binance_freshness_lag_seconds", "legendFormat": "{{symbol}} {{interval}}", "refId": "A"}]},
+    {"id": 6, "type": "timeseries", "title": "Quarantined Rows", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16}, "targets": [{"expr": "sum by (symbol, interval, reason) (rate(blockpulse_binance_quarantined_total[15m]))", "legendFormat": "{{symbol}} {{reason}}", "refId": "A"}]}
   ]
 }
