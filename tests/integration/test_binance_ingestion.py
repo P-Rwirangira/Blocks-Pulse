@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import func, select
 
 from blockpulse.domain.models import BinanceKline, QuarantinedKline
@@ -383,3 +384,232 @@ def test_backfill_fills_older_window_and_quarantines() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+class _FailingSpotClient(_FakeSpotClient):
+    def __init__(self, rows_by_symbol, fail_symbols=()) -> None:
+        super().__init__(rows_by_symbol)
+        self.fail_symbols = set(fail_symbols)
+        self.closed = False
+
+    async def klines_page(
+        self, symbol: str, interval: str, start: datetime, end: datetime, limit: int
+    ) -> KlinePage:
+        if symbol in self.fail_symbols:
+            raise RuntimeError("exchange unavailable")
+        return await super().klines_page(symbol, interval, start, end, limit)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_collector_paginates_and_reports_metrics(monkeypatch) -> None:
+    from blockpulse.infrastructure.observability import MetricsRegistry
+
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", '["ETHUSDT"]')
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_KLINE_LIMIT", "2")
+    get_settings.cache_clear()
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        fake = _FakeSpotClient(
+            {"ETHUSDT": [_kline(_hour(18, h), collected_at=_hour(18, h + 1)) for h in (0, 1, 2)]}
+        )
+        fake.quarantined = [
+            QuarantinedKline(
+                symbol="ETHUSDT",
+                interval="1h",
+                reason="invalid_ohlc",
+                raw_payload=[9],
+                received_at=_hour(18, 3),
+            )
+        ]
+        metrics = MetricsRegistry()
+        try:
+            written = await collect_once(metrics, database=database, client=fake, now=_hour(18, 3))
+            assert written == 3
+            assert len(fake.calls) == 2
+            rendered = metrics.render().decode()
+            assert "blockpulse_binance_quarantined_total" in rendered
+            assert "blockpulse_binance_freshness_lag_seconds" in rendered
+            assert "blockpulse_binance_klines_total" in rendered
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_collector_isolates_symbol_failures(monkeypatch) -> None:
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", '["ETHUSDT","BTCUSDT"]')
+    get_settings.cache_clear()
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        fake = _FailingSpotClient(
+            {
+                "ETHUSDT": [_kline(_hour(18, 0), collected_at=_hour(18, 1))],
+                "BTCUSDT": [],
+            },
+            fail_symbols={"BTCUSDT"},
+        )
+        try:
+            with pytest.raises(RuntimeError, match="failed for 1 symbol"):
+                await collect_once(database=database, client=fake, now=_hour(18, 3))
+            async with database.sessions() as session:
+                rows = await BinanceKlineRepository(session).recent("ETHUSDT", "1h", limit=10)
+                assert len(rows) == 1
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_collector_rejects_empty_symbol_config(monkeypatch) -> None:
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", "[]")
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="at least one Binance symbol"):
+            asyncio.run(collect_once())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_collect_once_closes_owned_resources(monkeypatch) -> None:
+    from blockpulse.interfaces.cli import binance_collector as collector_module
+
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", '["ETHUSDT"]')
+    get_settings.cache_clear()
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        fake = _FailingSpotClient(
+            {"ETHUSDT": [_kline(_hour(18, 0), collected_at=_hour(18, 1))]}
+        )
+        monkeypatch.setattr(collector_module, "BinanceSpotClient", lambda *a, **k: fake)
+        monkeypatch.setattr(collector_module, "Database", lambda url: database)
+        written = await collect_once(now=_hour(18, 3))
+        assert written == 1
+        assert fake.closed is True  # owned client closed in collect_once's finally
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_collect_forever_cycles_until_interrupted(monkeypatch, tmp_path) -> None:
+    from blockpulse.interfaces.cli import binance_collector as collector_module
+
+    monkeypatch.setenv(
+        "BLOCKPULSE_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'loop.db'}"
+    )
+    get_settings.cache_clear()
+    outcomes: list = [7, RuntimeError("boom"), KeyboardInterrupt()]
+    calls = {"count": 0}
+
+    async def fake_collect_once(metrics=None, **kwargs):
+        outcome = outcomes[min(calls["count"], len(outcomes) - 1)]
+        calls["count"] += 1
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    async def fake_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(collector_module, "collect_once", fake_collect_once)
+    monkeypatch.setattr(collector_module, "start_http_server", lambda *a, **k: None)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(collector_module.collect_forever())
+        assert calls["count"] == 3
+    finally:
+        get_settings.cache_clear()
+
+
+def test_collector_entry_points_exit_cleanly(monkeypatch) -> None:
+    from blockpulse.interfaces.cli import binance_collector as collector_module
+
+    async def fake_once(*args, **kwargs) -> int:
+        return 0
+
+    async def fake_forever() -> None:
+        return None
+
+    monkeypatch.setattr(collector_module, "collect_once", fake_once)
+    monkeypatch.setattr(collector_module, "collect_forever", fake_forever)
+    with pytest.raises(SystemExit) as excinfo:
+        collector_module.main()
+    assert excinfo.value.code == 0
+    with pytest.raises(SystemExit) as excinfo:
+        collector_module.worker_main()
+    assert excinfo.value.code in (0, None)
+
+
+def test_backfill_run_uses_fake_client(monkeypatch, tmp_path) -> None:
+    from blockpulse.interfaces.cli import binance_backfill as backfill_module
+
+    monkeypatch.setenv(
+        "BLOCKPULSE_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'backfill.db'}"
+    )
+    get_settings.cache_clear()
+    fake = _FailingSpotClient(
+        {
+            "ETHUSDT": [
+                _kline(_hour(18, 0), collected_at=_hour(18, 1)),
+                _kline(_hour(18, 1), collected_at=_hour(18, 2)),
+            ]
+        }
+    )
+    monkeypatch.setattr(backfill_module, "BinanceSpotClient", lambda *a, **k: fake)
+    try:
+        code = asyncio.run(
+            backfill_module.run(["ETHUSDT"], "1h", _hour(18, 0), _hour(18, 2))
+        )
+        assert code == 0
+        assert fake.closed is True
+    finally:
+        get_settings.cache_clear()
+
+
+def test_backfill_main_parses_utc_date_window(monkeypatch) -> None:
+    from blockpulse.interfaces.cli import binance_backfill as backfill_module
+
+    seen: dict = {}
+
+    async def fake_run(symbols, interval, start_time, end_time) -> int:
+        seen.update(symbols=symbols, interval=interval, start=start_time, end=end_time)
+        return 0
+
+    monkeypatch.setattr(backfill_module, "run", fake_run)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "blockpulse-backfill-binance",
+            "--symbol",
+            "ethusdt",
+            "--start-date",
+            "2026-01-01",
+            "--end-date",
+            "2026-01-02",
+        ],
+    )
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            backfill_module.main()
+        assert excinfo.value.code == 0
+        assert seen["start"] == datetime(2026, 1, 1, tzinfo=UTC)
+        assert seen["end"] == datetime(2026, 1, 3, tzinfo=UTC)
+    finally:
+        get_settings.cache_clear()
