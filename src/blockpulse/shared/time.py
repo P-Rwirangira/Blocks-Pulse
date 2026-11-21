@@ -3,6 +3,15 @@
 from datetime import UTC, datetime, timedelta
 
 _INTERVAL_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+_INTERVAL_MINUTES = {"m": 1, "h": 60, "d": 1_440, "w": 10_080}
+
+
+def _parse_interval(interval: str) -> tuple[int, str]:
+    """Split Binance interval notation into ``(count, suffix)`` or raise."""
+
+    if len(interval) < 2 or interval[-1] not in _INTERVAL_UNITS or not interval[:-1].isdigit():
+        raise ValueError(f"unsupported Binance interval: {interval}")
+    return int(interval[:-1]), interval[-1]
 
 
 def ensure_utc(value: datetime) -> datetime:
@@ -20,9 +29,15 @@ def ensure_utc(value: datetime) -> datetime:
 def interval_delta(interval: str) -> timedelta:
     """Translate Binance interval notation (``1m``, ``15m``, ``1h``, ``1d``) into a duration."""
 
-    if len(interval) < 2 or interval[-1] not in _INTERVAL_UNITS or not interval[:-1].isdigit():
-        raise ValueError(f"unsupported Binance interval: {interval}")
-    return timedelta(**{_INTERVAL_UNITS[interval[-1]]: int(interval[:-1])})
+    count, suffix = _parse_interval(interval)
+    return timedelta(**{_INTERVAL_UNITS[suffix]: count})
+
+
+def interval_minutes(interval: str) -> int:
+    """Return the length of one Binance interval in whole minutes."""
+
+    count, suffix = _parse_interval(interval)
+    return count * _INTERVAL_MINUTES[suffix]
 
 
 def candle_close_boundary(open_time: datetime, interval: str) -> datetime:
