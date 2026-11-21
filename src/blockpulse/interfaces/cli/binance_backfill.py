@@ -6,9 +6,13 @@ import json
 from datetime import UTC, date, datetime, timedelta
 
 from blockpulse.infrastructure.config.settings import get_settings
-from blockpulse.infrastructure.database.repositories import BinanceKlineRepository, Database
+from blockpulse.infrastructure.database.repositories import (
+    BinanceKlineRepository,
+    Database,
+    QuarantinedKlineRepository,
+)
 from blockpulse.market_data.adapters.binance.spot import BinanceSpotClient
-from blockpulse.shared.time import ensure_utc, interval_delta
+from blockpulse.shared.time import ensure_utc, interval_delta, next_open_time
 
 __all__ = ["backfill_symbol", "interval_delta", "main", "run"]
 
@@ -21,6 +25,7 @@ async def backfill_symbol(
     start_time: datetime,
     end_time: datetime,
     limit: int,
+    quarantine_repository: QuarantinedKlineRepository | None = None,
 ) -> tuple[int, int]:
     current_raw = await repository.latest_open_time(symbol, interval)
     earliest_raw = await repository.earliest_open_time(symbol, interval)
@@ -36,17 +41,19 @@ async def backfill_symbol(
     )
     inserted = 0
     pages = 0
-    step = interval_delta(interval)
     while next_start < end_time:
-        rows = await client.klines(symbol, interval, next_start, end_time, limit)
+        page = await client.klines_page(symbol, interval, next_start, end_time, limit)
         pages += 1
-        if not rows:
+        fetched = len(page.accepted) + len(page.quarantined)
+        if fetched == 0:
             break
-        inserted += await repository.add_many(rows)
-        last_open = max(row.open_time for row in rows)
-        next_start = last_open + step
-        if len(rows) < limit:
+        if page.quarantined and quarantine_repository is not None:
+            await quarantine_repository.add_many(page.quarantined)
+        result = await repository.upsert_many(page.accepted)
+        inserted += result.written
+        if not page.accepted or fetched < limit:
             break
+        next_start = next_open_time(max(row.open_time for row in page.accepted), interval)
     return pages, inserted
 
 
@@ -54,10 +61,15 @@ async def run(symbols: list[str], interval: str, start_time: datetime, end_time:
     settings = get_settings()
     database = Database(settings.database_url)
     await database.create_schema()
-    client = BinanceSpotClient(str(settings.binance_base_url), settings.rpc_timeout_seconds)
+    client = BinanceSpotClient(
+        str(settings.binance_base_url),
+        settings.rpc_timeout_seconds,
+        max_retries=settings.binance_max_retries,
+    )
     try:
         async with database.sessions() as session:
             repository = BinanceKlineRepository(session)
+            quarantine_repository = QuarantinedKlineRepository(session)
             for symbol in symbols:
                 pages, inserted = await backfill_symbol(
                     client,
@@ -67,12 +79,14 @@ async def run(symbols: list[str], interval: str, start_time: datetime, end_time:
                     start_time,
                     end_time,
                     settings.binance_kline_limit,
+                    quarantine_repository,
                 )
                 print(
                     f"symbol={symbol.upper()} interval={interval} pages={pages} inserted={inserted}"
                 )
         return 0
     finally:
+        await client.aclose()
         await database.close()
 
 

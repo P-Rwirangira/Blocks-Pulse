@@ -62,6 +62,18 @@ class MetricsRegistry:
             "Binance collection failures",
             registry=self.registry,
         )
+        self.binance_freshness_lag = Gauge(
+            "blockpulse_binance_freshness_lag_seconds",
+            "Seconds between the newest complete candle end and now",
+            ("symbol", "interval"),
+            registry=self.registry,
+        )
+        self.binance_quarantined = Counter(
+            "blockpulse_binance_quarantined_total",
+            "Rejected Binance kline rows by reason",
+            ("symbol", "interval", "reason"),
+            registry=self.registry,
+        )
         self.ai_validation = Counter(
             "blockpulse_ai_validation_total",
             "AI response validation outcomes",
@@ -92,6 +104,14 @@ class MetricsRegistry:
 
     def observe_binance_failure(self) -> None:
         self.binance_failures.inc()
+
+    def set_binance_freshness_lag(self, symbol: str, interval: str, lag_seconds: float) -> None:
+        self.binance_freshness_lag.labels(symbol, interval).set(max(lag_seconds, 0.0))
+
+    def observe_binance_quarantined(
+        self, symbol: str, interval: str, reason: str, count: int = 1
+    ) -> None:
+        self.binance_quarantined.labels(symbol, interval, reason).inc(count)
 
     def observe_ai_validation(self, state: str) -> None:
         self.ai_validation.labels(state).inc()

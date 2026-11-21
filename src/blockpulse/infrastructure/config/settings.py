@@ -50,9 +50,13 @@ class Settings(BaseSettings):
     worker_poll_seconds: float = Field(default=30, gt=0)
     pools_json: str = "[]"
     binance_base_url: AnyHttpUrl = "https://data-api.binance.vision"
-    binance_symbols_json: str = '["ETHUSDT"]'
+    binance_symbols_json: str = '["ETHUSDT","BTCUSDT","BNBUSDT","SOLUSDT"]'
     binance_interval: str = "1h"
     binance_kline_limit: int = Field(default=1_000, ge=1, le=1_000)
+    binance_max_retries: int = Field(default=3, ge=0)
+    binance_max_concurrency: int = Field(default=2, ge=1)
+    binance_max_pages_per_cycle: int = Field(default=5, ge=1)
+    binance_bootstrap_lookback_days: int = Field(default=2, ge=0)
 
 
 @lru_cache(maxsize=1)
