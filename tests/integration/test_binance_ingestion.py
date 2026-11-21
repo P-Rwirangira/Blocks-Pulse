@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 
 from blockpulse.domain.models import BinanceKline, QuarantinedKline
+from blockpulse.infrastructure.config.settings import get_settings
 from blockpulse.infrastructure.database.repositories import (
     BinanceKlineRepository,
     CollectionCursorRepository,
@@ -11,6 +12,9 @@ from blockpulse.infrastructure.database.repositories import (
     QuarantinedKlineRepository,
     QuarantinedKlineRow,
 )
+from blockpulse.interfaces.cli.binance_backfill import backfill_symbol
+from blockpulse.interfaces.cli.binance_collector import collect_once
+from blockpulse.market_data.adapters.binance.spot import KlinePage
 
 
 def test_collection_cursor_is_monotonic_and_utc_safe() -> None:
@@ -227,6 +231,154 @@ def test_concurrent_upserts_do_not_lose_the_batch(tmp_path) -> None:
                 rows = await BinanceKlineRepository(session).recent("ETHUSDT", "1h", limit=10)
                 assert len(rows) == 1
                 assert rows[0].close_price in {2050.0, 2060.0}
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+class _FakeSpotClient:
+    """In-memory klines_page stand-in recording the requested start times."""
+
+    def __init__(self, rows_by_symbol: dict[str, list[BinanceKline]]) -> None:
+        self.rows_by_symbol = rows_by_symbol
+        self.calls: list[tuple[str, datetime]] = []
+        self.quarantined: list[QuarantinedKline] = []
+
+    async def klines_page(
+        self, symbol: str, interval: str, start: datetime, end: datetime, limit: int
+    ) -> KlinePage:
+        self.calls.append((symbol, start))
+        accepted = [
+            row
+            for row in self.rows_by_symbol.get(symbol, [])
+            if start <= row.open_time < end
+        ][:limit]
+        return KlinePage(accepted=accepted, quarantined=list(self.quarantined))
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _hour(day: int, hour: int) -> datetime:
+    return datetime(2026, 11, day, hour, tzinfo=UTC)
+
+
+def test_collector_resumes_from_watermark(monkeypatch) -> None:
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", '["ETHUSDT"]')
+    get_settings.cache_clear()
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        rows = [
+            _kline(_hour(18, h), collected_at=_hour(18, h + 1)) for h in (0, 1, 2)
+        ]
+        fake = _FakeSpotClient({"ETHUSDT": rows})
+        try:
+            written = await collect_once(
+                database=database, client=fake, now=_hour(18, 3)
+            )
+            assert written == 3
+            async with database.sessions() as session:
+                watermark = await CollectionCursorRepository(session).get("ETHUSDT", "1h")
+                assert watermark == _hour(18, 2)
+
+            fake.rows_by_symbol["ETHUSDT"].append(
+                _kline(_hour(18, 3), collected_at=_hour(18, 4))
+            )
+            written = await collect_once(
+                database=database, client=fake, now=_hour(18, 4)
+            )
+            assert written == 1
+            assert fake.calls[-1] == ("ETHUSDT", _hour(18, 3))
+            async with database.sessions() as session:
+                watermark = await CollectionCursorRepository(session).get("ETHUSDT", "1h")
+                assert watermark == _hour(18, 3)
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_collector_bootstraps_from_latest_stored_candle(monkeypatch) -> None:
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", '["ETHUSDT"]')
+    get_settings.cache_clear()
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(
+                    [_kline(_hour(18, 10), collected_at=_hour(18, 11))]
+                )
+            fake = _FakeSpotClient(
+                {"ETHUSDT": [_kline(_hour(18, 11), collected_at=_hour(18, 12))]}
+            )
+            written = await collect_once(
+                database=database, client=fake, now=_hour(18, 12)
+            )
+            assert written == 1
+            assert fake.calls[0] == ("ETHUSDT", _hour(18, 11))
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_backfill_fills_older_window_and_quarantines() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                kline_repository = BinanceKlineRepository(session)
+                quarantine_repository = QuarantinedKlineRepository(session)
+                await kline_repository.upsert_many(
+                    [_kline(_hour(18, 10), collected_at=_hour(18, 11))]
+                )
+                fake = _FakeSpotClient(
+                    {
+                        "ETHUSDT": [
+                            _kline(_hour(18, h), collected_at=_hour(18, h + 1))
+                            for h in (0, 1, 2)
+                        ]
+                    }
+                )
+                fake.quarantined = [
+                    QuarantinedKline(
+                        symbol="ETHUSDT",
+                        interval="1h",
+                        reason="invalid_ohlc",
+                        raw_payload=[1, 2],
+                        received_at=_hour(18, 3),
+                    )
+                ]
+                pages, inserted = await backfill_symbol(
+                    fake,
+                    kline_repository,
+                    "ETHUSDT",
+                    "1h",
+                    _hour(18, 0),
+                    _hour(18, 3),
+                    10,
+                    quarantine_repository,
+                )
+                assert pages == 1
+                assert inserted == 3
+                rows = await kline_repository.recent("ETHUSDT", "1h", limit=10)
+                assert len(rows) == 4
+                count = await session.scalar(
+                    select(func.count()).select_from(QuarantinedKlineRow)
+                )
+                assert count == 1
         finally:
             await database.close()
 
