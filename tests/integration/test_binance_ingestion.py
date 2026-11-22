@@ -776,3 +776,42 @@ def test_candle_feature_service_quality_only_writes_no_features() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+def test_feature_cli_run_builds_features(monkeypatch, tmp_path) -> None:
+    from blockpulse.infrastructure.database.repositories import FeatureRepository
+    from blockpulse.interfaces.cli import binance_features as features_module
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'features.db'}"
+    monkeypatch.setenv("BLOCKPULSE_DATABASE_URL", url)
+    get_settings.cache_clear()
+    start = OPEN
+    end = OPEN + timedelta(hours=200)
+
+    async def seed() -> None:
+        database = Database(url)
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_series())
+        finally:
+            await database.close()
+
+    async def verify() -> None:
+        database = Database(url)
+        try:
+            async with database.sessions() as session:
+                stored = await FeatureRepository(session).recent("ETHUSDT:1h", limit=5)
+                assert len(stored) == 5
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(seed())
+        code = asyncio.run(
+            features_module.run(["ETHUSDT"], "1h", start, end, now=end)
+        )
+        assert code == 0
+        asyncio.run(verify())
+    finally:
+        get_settings.cache_clear()
