@@ -141,3 +141,15 @@ def test_zero_mad_z_is_capped_and_finite() -> None:
 
 def test_empty_input_builds_no_features() -> None:
     assert build_candle_features([], interval="1h") == []
+
+
+def test_zero_volume_and_trades_are_degraded_zeroes() -> None:
+    candles = _series(10)
+    candles[5] = candles[5].model_copy(update={"volume": 0.0, "trade_count": 0})
+    features = build_candle_features(candles, interval="1h")
+    imbalance = _at(features, 5, "taker_imbalance")
+    assert imbalance is not None
+    assert imbalance.value == 0.0 and imbalance.quality_status == "degraded"
+    avg_size = _at(features, 5, "avg_trade_size")
+    assert avg_size is not None
+    assert avg_size.value == 0.0 and avg_size.quality_status == "degraded"

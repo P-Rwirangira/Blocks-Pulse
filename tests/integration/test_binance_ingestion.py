@@ -815,3 +815,92 @@ def test_feature_cli_run_builds_features(monkeypatch, tmp_path) -> None:
         asyncio.run(verify())
     finally:
         get_settings.cache_clear()
+
+
+def test_feature_cli_quality_only_stores_report_without_features(
+    monkeypatch, tmp_path
+) -> None:
+    from blockpulse.infrastructure.database.repositories import (
+        FeatureRepository,
+        KlineQualityRepository,
+    )
+    from blockpulse.interfaces.cli import binance_features as features_module
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'quality_only.db'}"
+    monkeypatch.setenv("BLOCKPULSE_DATABASE_URL", url)
+    get_settings.cache_clear()
+    start = OPEN
+    end = OPEN + timedelta(hours=10)
+
+    async def seed() -> None:
+        database = Database(url)
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_series(10))
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(seed())
+        code = asyncio.run(
+            features_module.run(
+                ["ETHUSDT"], "1h", start, end, quality_only=True, now=end
+            )
+        )
+        assert code == 0
+
+        async def verify() -> None:
+            database = Database(url)
+            try:
+                async with database.sessions() as session:
+                    assert await FeatureRepository(session).recent("ETHUSDT:1h") == []
+                    reports = await KlineQualityRepository(session).recent("ETHUSDT", "1h")
+                    assert len(reports) == 1
+            finally:
+                await database.close()
+
+        asyncio.run(verify())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_feature_cli_main_parses_quality_only(monkeypatch) -> None:
+    from blockpulse.interfaces.cli import binance_features as features_module
+
+    seen: dict = {}
+
+    async def fake_run(symbols, interval, start_time, end_time, *, quality_only=False, now=None):
+        seen.update(
+            symbols=symbols,
+            interval=interval,
+            start=start_time,
+            end=end_time,
+            quality_only=quality_only,
+        )
+        return 0
+
+    monkeypatch.setattr(features_module, "run", fake_run)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "blockpulse-build-features",
+            "--symbol",
+            "ethusdt",
+            "--start-date",
+            "2026-01-01",
+            "--end-date",
+            "2026-01-02",
+            "--quality-only",
+        ],
+    )
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            features_module.main()
+        assert excinfo.value.code == 0
+        assert seen["quality_only"] is True
+        assert seen["start"] == datetime(2026, 1, 1, tzinfo=UTC)
+        assert seen["end"] == datetime(2026, 1, 3, tzinfo=UTC)
+    finally:
+        get_settings.cache_clear()
