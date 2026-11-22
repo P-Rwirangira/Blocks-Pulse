@@ -613,3 +613,64 @@ def test_backfill_main_parses_utc_date_window(monkeypatch) -> None:
         assert seen["end"] == datetime(2026, 1, 3, tzinfo=UTC)
     finally:
         get_settings.cache_clear()
+
+
+def test_kline_quality_reports_are_idempotent() -> None:
+    from blockpulse.market_data.application.quality import KlineQualityReport
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        report = KlineQualityReport(
+            symbol="ETHUSDT",
+            interval="1h",
+            checked_at=_hour(18, 5),
+            expected_count=5,
+            present_count=4,
+            missing_count=1,
+            gap_count=1,
+            stale=False,
+            invalid_ohlc_count=0,
+            issues=("missing_candles",),
+            missing_open_times=(_hour(18, 2),),
+        )
+        try:
+            async with database.sessions() as session:
+                from blockpulse.infrastructure.database.repositories import (
+                    KlineQualityRepository,
+                )
+
+                repository = KlineQualityRepository(session)
+                assert await repository.add(report) is True
+                assert await repository.add(report) is False
+                rows = await repository.recent("ETHUSDT", "1h")
+                assert len(rows) == 1
+                assert rows[0].issues == ["missing_candles"]
+                assert rows[0].missing_count == 1
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_fetch_range_returns_ascending_utc_candles() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                repository = BinanceKlineRepository(session)
+                candles = [
+                    _kline(_hour(18, h), collected_at=_hour(18, h + 1)) for h in (0, 1, 2, 3)
+                ]
+                await repository.upsert_many(candles)
+                fetched = await repository.fetch_range(
+                    "ETHUSDT", "1h", _hour(18, 1), _hour(18, 3)
+                )
+                assert [candle.open_time for candle in fetched] == [_hour(18, 1), _hour(18, 2)]
+                assert all(candle.open_time.tzinfo is not None for candle in fetched)
+                assert fetched[0].close_price == 2050.0
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())

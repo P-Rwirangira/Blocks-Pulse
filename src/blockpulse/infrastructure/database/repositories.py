@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 
-from sqlalchemy import BIGINT, JSON, DateTime, Float, Integer, String, select
+from sqlalchemy import BIGINT, JSON, Boolean, DateTime, Float, Integer, String, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import (
@@ -32,6 +32,7 @@ from blockpulse.domain.models import (
     QuarantinedKline,
     RpcObservation,
 )
+from blockpulse.market_data.application.quality import KlineQualityReport
 from blockpulse.shared.time import ensure_utc
 
 
@@ -136,6 +137,24 @@ class QuarantinedKlineRow(Base):
     reason: Mapped[str] = mapped_column(String(40), index=True)
     raw_payload: Mapped[list] = mapped_column(JSON)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class KlineQualityReportRow(Base):
+    """Persisted data-quality result for one stored kline window."""
+
+    __tablename__ = "kline_quality_reports"
+
+    report_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(30), index=True)
+    interval: Mapped[str] = mapped_column(String(10), index=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    expected_count: Mapped[int] = mapped_column(Integer)
+    present_count: Mapped[int] = mapped_column(Integer)
+    missing_count: Mapped[int] = mapped_column(Integer)
+    gap_count: Mapped[int] = mapped_column(Integer)
+    stale: Mapped[bool] = mapped_column(Boolean)
+    invalid_ohlc_count: Mapped[int] = mapped_column(Integer)
+    issues: Mapped[list] = mapped_column(JSON)
 
 
 class HealthMetricRow(Base):
@@ -913,6 +932,43 @@ class BinanceKlineRepository:
         )
         return list(result)
 
+    async def fetch_range(
+        self, symbol: str, interval: str, start: datetime, end: datetime
+    ) -> list[BinanceKline]:
+        """Return domain candles with ``start <= open_time < end``, oldest first."""
+
+        result = await self.session.scalars(
+            select(BinanceKlineRow)
+            .where(
+                BinanceKlineRow.symbol == symbol,
+                BinanceKlineRow.interval == interval,
+                BinanceKlineRow.open_time >= ensure_utc(start),
+                BinanceKlineRow.open_time < ensure_utc(end),
+            )
+            .order_by(BinanceKlineRow.open_time.asc())
+        )
+        return [
+            BinanceKline(
+                symbol=row.symbol,
+                interval=row.interval,
+                open_time=ensure_utc(row.open_time),
+                close_time=ensure_utc(row.close_time),
+                open_price=row.open_price,
+                high_price=row.high_price,
+                low_price=row.low_price,
+                close_price=row.close_price,
+                volume=row.volume,
+                quote_volume=row.quote_volume,
+                trade_count=row.trade_count,
+                taker_buy_volume=row.taker_buy_volume,
+                taker_buy_quote_volume=row.taker_buy_quote_volume,
+                collected_at=ensure_utc(row.collected_at),
+                source=row.source,
+                raw_payload=row.raw_payload,
+            )
+            for row in result
+        ]
+
 
 def quarantined_kline_id(item: QuarantinedKline) -> str:
     """Build a stable identity for one quarantined source row and reason."""
@@ -995,6 +1051,65 @@ class QuarantinedKlineRepository:
             inserted += 1
         await self.session.commit()
         return inserted
+
+
+def kline_quality_report_id(report: KlineQualityReport) -> str:
+    """Build a stable identity for one kline quality assessment."""
+
+    value = "|".join(
+        [
+            report.symbol,
+            report.interval,
+            ensure_utc(report.checked_at).isoformat(),
+            ",".join(report.issues),
+            str(report.missing_count),
+            str(report.invalid_ohlc_count),
+        ]
+    )
+    return sha256(value.encode("utf-8")).hexdigest()
+
+
+class KlineQualityRepository:
+    """Repository for idempotent kline quality reports."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def add(self, report: KlineQualityReport) -> bool:
+        key = kline_quality_report_id(report)
+        if await self.session.get(KlineQualityReportRow, key) is not None:
+            return False
+        self.session.add(
+            KlineQualityReportRow(
+                report_id=key,
+                symbol=report.symbol,
+                interval=report.interval,
+                checked_at=ensure_utc(report.checked_at),
+                expected_count=report.expected_count,
+                present_count=report.present_count,
+                missing_count=report.missing_count,
+                gap_count=report.gap_count,
+                stale=report.stale,
+                invalid_ohlc_count=report.invalid_ohlc_count,
+                issues=list(report.issues),
+            )
+        )
+        await self.session.commit()
+        return True
+
+    async def recent(
+        self, symbol: str, interval: str, limit: int = 20
+    ) -> list[KlineQualityReportRow]:
+        result = await self.session.scalars(
+            select(KlineQualityReportRow)
+            .where(
+                KlineQualityReportRow.symbol == symbol,
+                KlineQualityReportRow.interval == interval,
+            )
+            .order_by(KlineQualityReportRow.checked_at.desc())
+            .limit(limit)
+        )
+        return list(result)
 
 
 class Database:
