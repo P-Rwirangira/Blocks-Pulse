@@ -74,6 +74,12 @@ class MetricsRegistry:
             ("symbol", "interval", "reason"),
             registry=self.registry,
         )
+        self.candle_features = Counter(
+            "blockpulse_candle_features_total",
+            "Candle feature snapshots built by feature name",
+            ("feature_name",),
+            registry=self.registry,
+        )
         self.ai_validation = Counter(
             "blockpulse_ai_validation_total",
             "AI response validation outcomes",
@@ -115,6 +121,9 @@ class MetricsRegistry:
 
     def observe_ai_validation(self, state: str) -> None:
         self.ai_validation.labels(state).inc()
+
+    def observe_candle_features(self, feature_name: str, count: int) -> None:
+        self.candle_features.labels(feature_name).inc(count)
 
     def render(self) -> bytes:
         return generate_latest(self.registry)
