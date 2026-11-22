@@ -68,7 +68,12 @@ readiness checks, structured collection counters, and reversible migrations.
 
 Charts in the prototype are illustrative demo telemetry. They are not live measurements and must be replaced or clearly labelled when the implementation begins.
 
-Phase 5 now provides the first end-to-end ML foundation: traceable features,
+Phase 2 adds the Binance quality gate and feature store: stored candles are
+assessed for completeness, gaps, staleness, and OHLC validity
+(`kline_quality_reports`), and past-only `candle-v1` features (log returns,
+realized volatility, robust volume/trade-count z-scores, taker imbalance,
+and an Amihud-style illiquidity proxy) are persisted with full source-candle
+traceability via `blockpulse-build-features`. Phase 5 now provides the first end-to-end ML foundation: traceable features,
 deterministic baselines, a seeded multivariate detector, persisted anomaly scores,
 and time-aware evaluation records. Phase 6 now adds deterministic incident
 lifecycle, evidence packages, read-only investigation tools, grounded AI

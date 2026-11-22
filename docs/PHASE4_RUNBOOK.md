@@ -59,9 +59,16 @@ and counted in `blockpulse_binance_quarantined_total{reason}`.
   cycle count and duration (wired in `collect_forever`).
 
 A failed or stale candle must be treated as a data-quality warning, not as
-evidence of a market event. Completeness/quality *gating* of downstream
-features belongs to the Phase 2 quality layer; Phase 1 guarantees the cursor,
-freshness, and quarantine signals it needs.
+evidence of a market event.
+
+Phase 2 consumes these signals before feature building: stored candles are
+assessed by `assess_kline_quality` (completeness on the expected candle
+grid, gap runs, staleness beyond a grace interval, OHLC invariants), the
+report is persisted in `kline_quality_reports`, and feature snapshots whose
+window spans a missing/invalid candle are marked `"degraded"` rather than
+silently treated as valid. Build reports/features with
+`blockpulse-build-features` (add `--quality-only` for reports alone); see
+`docs/PHASE5_ML_RUNBOOK.md` for the `candle-v1` contract.
 
 ## Failure handling
 

@@ -21,8 +21,44 @@ aligned into `FeatureVector` rows; incomplete windows are excluded explicitly.
 
 Implemented feature families:
 
-- Binance candles, volumes, price, volatility, and trade-count behavior.
-- Rolling price/volume dispersion and market-liquidity proxies.
+- Legacy RPC health features (`rpc-v1`: error rate, p95 latency, block
+  disagreement) from `chain_health.application.features` — retained for the
+  removed RPC pipeline; not fed by the active Binance collector.
+- Binance candle features (`candle-v1`) from
+  `market_data.application.features`, built only for **closed** candles:
+
+  | Feature | Definition | Min. history |
+  |---|---|---|
+  | `log_return_1` | `ln(close_t / close_{t-1})`, contiguous candles only | 2 |
+  | `range_pct`, `body_pct` | `(high-low)/close`, `(close-open)/close` | 1 |
+  | `realized_vol_24` | population σ of the last 24 log-returns | 25 candles |
+  | `volume_z_168`, `quote_volume_z_168`, `trade_count_z_168` | signed robust (median/MAD) z vs the **prior** 168 candles; ±10 cap when MAD = 0 | 169 |
+  | `taker_imbalance` | `(2*taker_buy_volume - volume) / volume` (flow-pressure proxy) | 1 |
+  | `avg_trade_size` | `volume / trade_count` | 1 |
+  | `amihud_24` | median `|log_return| / quote_volume` over 24 (illiquidity **proxy**, not order-book depth) | 25 |
+  | `volume_ratio_24` | `volume_t / median(prior 24 volumes)` | 25 |
+  | `gap_prev` | 1.0 when the previous candle is missing/unknown | 1 |
+
+Leakage contract: rolling windows end at candle *t* and every baseline uses
+only candles **before** *t*; a feature is omitted until its minimum history
+is met, and stored values are always finite. This is enforced by a unit test
+asserting that appending future candles never changes past feature values.
+
+Quality contract: before features are built, stored candles pass
+`assess_kline_quality` (completeness on the expected candle grid, gap runs,
+staleness with a grace interval, OHLC invariants). The report is persisted
+in `kline_quality_reports`. A snapshot is stored with
+`quality_status="degraded"` when its contributing window spans a missing or
+invalid candle (or has a zero denominator); it is omitted only when it is
+undefined (e.g. `log_return_1` after a gap).
+
+Build features (or quality-only reports) with:
+
+```bash
+blockpulse-build-features --symbol ETHUSDT --interval 1h \
+  --start-date 2023-11-18 --end-date 2026-11-18
+# quality-only: add --quality-only
+```
 
 ## Detectors
 
