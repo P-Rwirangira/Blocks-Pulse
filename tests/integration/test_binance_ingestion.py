@@ -674,3 +674,105 @@ def test_fetch_range_returns_ascending_utc_candles() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+def _seed_series(count: int = 200, *, skip: int | None = None) -> list[BinanceKline]:
+    candles = []
+    for index in range(count):
+        if index == skip:
+            continue
+        open_time = OPEN + timedelta(hours=index)
+        candles.append(_kline(open_time, collected_at=open_time + timedelta(hours=1)))
+    return candles
+
+
+def test_candle_feature_service_persists_idempotently() -> None:
+    from blockpulse.infrastructure.database.repositories import (
+        FeatureRepository,
+        KlineQualityRepository,
+    )
+    from blockpulse.market_data.application.service import CandleFeatureService
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        start = OPEN
+        end = OPEN + timedelta(hours=200)
+        now = end
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_series())
+                service = CandleFeatureService()
+                first = await service.build_and_store(
+                    session, "ethusdt", "1h", start=start, end=end, now=now
+                )
+                assert first.candles_seen == 200
+                assert first.features_written > 0
+                assert first.report.valid
+
+                second = await service.build_and_store(
+                    session, "ETHUSDT", "1h", start=start, end=end, now=now
+                )
+                assert second.features_written == 0
+
+                stored = await FeatureRepository(session).recent("ETHUSDT:1h", limit=5)
+                assert len(stored) == 5
+                reports = await KlineQualityRepository(session).recent("ETHUSDT", "1h")
+                assert len(reports) == 1
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_candle_feature_service_marks_gap_windows_degraded() -> None:
+    from blockpulse.market_data.application.service import CandleFeatureService
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        start = OPEN
+        end = OPEN + timedelta(hours=200)
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_series(skip=100))
+                result = await CandleFeatureService().build_and_store(
+                    session, "ETHUSDT", "1h", start=start, end=end, now=end
+                )
+                assert result.candles_seen == 199
+                assert result.report.missing_count == 1
+                last_open = end - timedelta(hours=1)
+                last_z = next(
+                    f
+                    for f in result.features
+                    if f.feature_name == "volume_z_168" and f.measured_at == last_open
+                )
+                assert last_z.quality_status == "degraded"
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_candle_feature_service_quality_only_writes_no_features() -> None:
+    from blockpulse.infrastructure.database.repositories import FeatureRepository
+    from blockpulse.market_data.application.service import CandleFeatureService
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        start = OPEN
+        end = OPEN + timedelta(hours=10)
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_series(10))
+                report = await CandleFeatureService().assess_and_store(
+                    session, "ETHUSDT", "1h", start=start, end=end, now=end
+                )
+                assert report.valid
+                stored = await FeatureRepository(session).recent("ETHUSDT:1h", limit=5)
+                assert stored == []
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
