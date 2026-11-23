@@ -12,6 +12,20 @@ def test_phase8_settings_have_reproducible_september_defaults() -> None:
     assert settings.incident_alert_severities == ["critical"]
 
 
+def test_detection_settings_defaults_and_overrides(monkeypatch) -> None:
+    settings = Settings(_env_file=None)
+    assert settings.detection_alpha == 0.01
+    assert settings.detection_poll_seconds == 60
+    assert settings.detector_train_candles == 1_500
+    assert settings.detector_calibration_candles == 500
+
+    monkeypatch.setenv("BLOCKPULSE_DETECTION_ALPHA", "0.05")
+    monkeypatch.setenv("BLOCKPULSE_DETECTOR_TRAIN_CANDLES", "300")
+    overridden = Settings(_env_file=None)
+    assert overridden.detection_alpha == 0.05
+    assert overridden.detector_train_candles == 300
+
+
 def test_settings_parse_phase8_environment_values(monkeypatch) -> None:
     monkeypatch.setenv("BLOCKPULSE_COLLECTOR_ENABLED", "false")
     monkeypatch.setenv("BLOCKPULSE_REPLAY_START_DATE", "2026-09-07")

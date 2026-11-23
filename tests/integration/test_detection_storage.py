@@ -281,3 +281,124 @@ def test_detector_cli_run_creates_incident(monkeypatch, tmp_path) -> None:
         asyncio.run(verify())
     finally:
         get_settings.cache_clear()
+
+
+def test_detector_loop_processes_from_collection_watermark(monkeypatch) -> None:
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.infrastructure.database.repositories import CollectionCursorRepository
+    from blockpulse.interfaces.cli import binance_detector as detector_module
+
+    get_settings.cache_clear()
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        candle = _candle_series(11)[10]
+        try:
+            async with database.sessions() as session:
+                service = CandleDetectionService()
+                # No collection watermark yet: nothing to process.
+                assert await detector_module._process_new_candles(
+                    session, "ETHUSDT", "1h", START + timedelta(hours=11), service
+                ) is None
+
+                await BinanceKlineRepository(session).upsert_many([candle])
+                await CollectionCursorRepository(session).advance(
+                    "ETHUSDT", "1h", candle.open_time, updated_at=candle.open_time
+                )
+                result = await detector_module._process_new_candles(
+                    session, "ETHUSDT", "1h", START + timedelta(hours=11), service
+                )
+                assert result is not None and result.candles_seen == 1
+
+                # Detection cursor now at the watermark: nothing new.
+                assert await detector_module._process_new_candles(
+                    session, "ETHUSDT", "1h", START + timedelta(hours=11), service
+                ) is None
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_detector_forever_cycles_until_interrupted(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_detector as detector_module
+
+    monkeypatch.setenv("BLOCKPULSE_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'loop.db'}")
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", '["ETHUSDT"]')
+    get_settings.cache_clear()
+    outcomes: list = [
+        SimpleNamespace(candles_seen=3, scores_written=2, incidents_created=1),
+        RuntimeError("boom"),
+        KeyboardInterrupt(),
+    ]
+    calls = {"count": 0}
+
+    async def fake_process(session, symbol, interval, now, service):
+        outcome = outcomes[min(calls["count"], len(outcomes) - 1)]
+        calls["count"] += 1
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    async def fake_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(detector_module, "_process_new_candles", fake_process)
+    monkeypatch.setattr(detector_module, "start_http_server", lambda *a, **k: None)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(detector_module.run_forever())
+        assert calls["count"] == 3
+    finally:
+        get_settings.cache_clear()
+
+
+def test_detector_entry_points(monkeypatch) -> None:
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_detector as detector_module
+
+    seen: dict = {}
+
+    async def fake_run(symbols, interval, start_time, end_time, *, alpha=None, now=None):
+        seen.update(symbols=symbols, alpha=alpha, start=start_time, end=end_time)
+        return 0
+
+    async def fake_forever() -> None:
+        return None
+
+    monkeypatch.setattr(detector_module, "run", fake_run)
+    monkeypatch.setattr(detector_module, "run_forever", fake_forever)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "blockpulse-detect",
+            "--symbol",
+            "ethusdt",
+            "--alpha",
+            "0.05",
+            "--start-date",
+            "2026-01-01",
+            "--end-date",
+            "2026-01-02",
+        ],
+    )
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            detector_module.main()
+        assert excinfo.value.code == 0
+        assert seen["alpha"] == 0.05
+        assert seen["start"] == datetime(2026, 1, 1, tzinfo=UTC)
+        with pytest.raises(SystemExit) as excinfo:
+            detector_module.worker_main()
+        assert excinfo.value.code in (0, None)
+    finally:
+        get_settings.cache_clear()
