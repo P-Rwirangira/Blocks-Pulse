@@ -1,16 +1,29 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from blockpulse.domain.models import AnomalyScore, HealthStatus, Incident, IncidentStatus
+from blockpulse.domain.models import (
+    AnomalyScore,
+    BinanceKline,
+    HealthStatus,
+    Incident,
+    IncidentStatus,
+)
 from blockpulse.infrastructure.database.repositories import (
     AnomalyRepository,
+    BinanceKlineRepository,
     Database,
     DetectionCursorRepository,
     IncidentRepository,
 )
+from blockpulse.market_data.application.service import (
+    CandleDetectionService,
+    CandleFeatureService,
+)
+
+START = datetime(2026, 11, 18, tzinfo=UTC)
 
 
 def _score(anomaly_id: str = "score-1", p_value: float | None = 0.004) -> AnomalyScore:
@@ -104,6 +117,126 @@ def test_active_fingerprint_lookup_and_uniqueness() -> None:
                 row.status = "resolved"
                 await session.commit()
                 assert await repository.get_active_by_fingerprint("fp-1") is None
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def _candle_series(count: int = 260, *, skip: int | None = None, spike: bool = False):
+    candles = []
+    for index in range(count):
+        if index == skip:
+            continue
+        open_time = START + timedelta(hours=index)
+        close = 100.0 * (1.0005**index)
+        volume = 10000.0 if spike and index == count - 1 else 100.0 + (index % 7)
+        candles.append(
+            BinanceKline(
+                symbol="ETHUSDT",
+                interval="1h",
+                open_time=open_time,
+                close_time=open_time + timedelta(hours=1) - timedelta(milliseconds=1),
+                open_price=close * 0.999,
+                high_price=close * 1.002,
+                low_price=close * 0.998,
+                close_price=close,
+                volume=volume,
+                quote_volume=volume * close,
+                trade_count=50,
+                taker_buy_volume=volume * 0.55,
+                taker_buy_quote_volume=volume * close * 0.55,
+                collected_at=open_time + timedelta(hours=1),
+                raw_payload=[index],
+            )
+        )
+    return candles
+
+
+async def _seed_with_features(session, candles) -> datetime:
+    end = START + timedelta(hours=260)
+    await BinanceKlineRepository(session).upsert_many(candles)
+    await CandleFeatureService().build_and_store(
+        session, "ETHUSDT", "1h", start=START, end=end, now=end
+    )
+    return end
+
+
+def test_detection_creates_incident_once_for_volume_spike() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        spike_open = START + timedelta(hours=259)
+        try:
+            async with database.sessions() as session:
+                end = await _seed_with_features(session, _candle_series(spike=True))
+                service = CandleDetectionService(alpha=0.05, calibration_candles=20)
+                result = await service.detect_and_store(
+                    session, "ETHUSDT", "1h", start=spike_open, end=end, now=end
+                )
+                # Calibrated p-value is recorded; the extreme univariate
+                # breach (critical L2) creates the incident even though a
+                # single-feature spike need not rank extreme in 12-D IF.
+                assert spike_open in result.p_values
+                assert result.scores_written > 0
+                assert result.incidents_created == 1
+
+                incidents = await IncidentRepository(session).recent(chain_id=0)
+                assert len(incidents) == 1
+                assert "anomaly" in incidents[0].title
+                evidence = await IncidentRepository(session).evidence(incidents[0].incident_id)
+                assert evidence  # anomaly + feature evidence persisted
+
+                rerun = await service.detect_and_store(
+                    session, "ETHUSDT", "1h", start=spike_open, end=end, now=end
+                )
+                assert rerun.incidents_created == 0
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_detection_clean_series_creates_no_incident() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        last_open = START + timedelta(hours=259)
+        try:
+            async with database.sessions() as session:
+                end = await _seed_with_features(session, _candle_series())
+                result = await CandleDetectionService(
+                    alpha=0.05, calibration_candles=20
+                ).detect_and_store(
+                    session, "ETHUSDT", "1h", start=last_open, end=end, now=end
+                )
+                assert result.incidents_created == 0
+                assert result.quality.valid
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_detection_gap_creates_quality_incident() -> None:
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        window_start = START + timedelta(hours=90)
+        try:
+            async with database.sessions() as session:
+                end = await _seed_with_features(session, _candle_series(skip=100))
+                result = await CandleDetectionService(
+                    alpha=0.05, calibration_candles=20
+                ).detect_and_store(
+                    session, "ETHUSDT", "1h", start=window_start, end=end, now=end
+                )
+                assert result.quality.missing_count == 1
+                incidents = await IncidentRepository(session).recent(chain_id=0)
+                quality = [i for i in incidents if i.title.startswith("Data quality")]
+                assert len(quality) == 1
+                evidence = await IncidentRepository(session).evidence(quality[0].incident_id)
+                assert evidence and evidence[0].evidence_type == "kline_quality_report"
         finally:
             await database.close()
 

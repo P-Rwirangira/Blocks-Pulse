@@ -2,15 +2,20 @@
 
 from datetime import datetime
 from hashlib import sha256
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from blockpulse.domain.models import (
     AnomalyEvent,
     AnomalyScore,
+    HealthStatus,
     Incident,
     IncidentStatus,
     IncidentStatusChange,
 )
+from blockpulse.shared.time import ensure_utc
+
+if TYPE_CHECKING:
+    from blockpulse.market_data.application.quality import KlineQualityReport
 
 
 ALLOWED_TRANSITIONS: Final[dict[IncidentStatus, frozenset[IncidentStatus]]] = {
@@ -45,7 +50,9 @@ class IncidentService:
             evidence_ids=evidence_ids,
         )
 
-    def open_from_score(self, anomaly: AnomalyScore, *, dedupe_window_minutes: int = 15) -> Incident:
+    def open_from_score(
+        self, anomaly: AnomalyScore, *, dedupe_window_minutes: int = 15
+    ) -> Incident:
         """Create the same incident for a persisted detector result every time."""
 
         fingerprint = self.fingerprint(anomaly, dedupe_window_minutes=dedupe_window_minutes)
@@ -60,6 +67,42 @@ class IncidentService:
             anomaly_event_id=anomaly.anomaly_id,
             anomaly_score_id=anomaly.anomaly_id,
             evidence_ids=[*anomaly.feature_ids],
+            fingerprint=fingerprint,
+        )
+
+    def open_from_quality(
+        self, report: "KlineQualityReport", *, dedupe_window_minutes: int = 1_440
+    ) -> Incident:
+        """Create a data-quality incident from one kline quality report.
+
+        Distinct from a market anomaly: the fingerprint groups by symbol,
+        interval, sorted issues, and a dedupe time bucket, and the event id
+        stays within the 64-char storage column.
+        """
+
+        if dedupe_window_minutes <= 0:
+            raise ValueError("dedupe_window_minutes must be positive")
+        checked_at = ensure_utc(report.checked_at)
+        issues = ",".join(sorted(report.issues))
+        bucket = int(checked_at.timestamp()) // (dedupe_window_minutes * 60)
+        fingerprint = sha256(
+            "|".join(
+                ["kline_quality", report.symbol, report.interval, issues, str(bucket)]
+            ).encode()
+        ).hexdigest()
+        event_id = "kq-" + sha256(
+            f"{report.symbol}|{report.interval}|{checked_at.isoformat()}|{issues}".encode()
+        ).hexdigest()[:40]
+        severity = HealthStatus.CRITICAL if report.stale else HealthStatus.WARNING
+        return Incident(
+            incident_id=f"inc-{fingerprint[:20]}",
+            chain_id=0,
+            created_at=checked_at,
+            status=IncidentStatus.OPEN,
+            severity=severity,
+            title=f"Data quality issue on {report.symbol}:{report.interval}",
+            anomaly_event_id=event_id,
+            evidence_ids=[event_id],
             fingerprint=fingerprint,
         )
 
