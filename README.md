@@ -73,7 +73,13 @@ assessed for completeness, gaps, staleness, and OHLC validity
 (`kline_quality_reports`), and past-only `candle-v1` features (log returns,
 realized volatility, robust volume/trade-count z-scores, taker imbalance,
 and an Amihud-style illiquidity proxy) are persisted with full source-candle
-traceability via `blockpulse-build-features`. Phase 5 now provides the first end-to-end ML foundation: traceable features,
+traceability via `blockpulse-build-features`. Phase 3 wires detection to
+incidents end-to-end: layered detectors (data-quality rules, robust MAD,
+EWMA change-point, and conformally calibrated IsolationForest whose
+false-alarm rate is set by an explicit alpha policy) run in
+`blockpulse-detect`/`blockpulse-detect-loop`, persist versioned anomaly
+scores with p-values, and create deduplicated incidents with evidence.
+Phase 5 now provides the first end-to-end ML foundation: traceable features,
 deterministic baselines, a seeded multivariate detector, persisted anomaly scores,
 and time-aware evaluation records. Phase 6 now adds deterministic incident
 lifecycle, evidence packages, read-only investigation tools, grounded AI

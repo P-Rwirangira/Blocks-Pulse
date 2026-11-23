@@ -3,6 +3,14 @@
 Phase 6 turns versioned anomaly scores into operator-facing incidents without
 making a model score or an LLM response the source of truth.
 
+As of Phase 3, the Binance detector worker (`blockpulse-detect` /
+`blockpulse-detect-loop`) creates these incidents automatically from
+ensemble-confirmed detector scores (`open_from_score`, deduplicated by
+active fingerprint) and creates data-quality incidents from failed kline
+quality assessments (`open_from_quality`). Evidence rows are persisted at
+creation time via `EvidencePackageBuilder`; the flow below remains the
+investigation path on top of those incidents.
+
 ## Flow
 
 ```text

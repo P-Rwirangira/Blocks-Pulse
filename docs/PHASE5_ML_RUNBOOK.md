@@ -62,13 +62,50 @@ blockpulse-build-features --symbol ETHUSDT --interval 1h \
 
 ## Detectors
 
-- `robust_mad`: median/MAD baseline for resistant univariate detection.
-- `ewma_change_point`: abrupt regime-shift detection.
-- `isolation_forest`: seeded multivariate detector over aligned vectors.
+Detection runs in three layers over closed candles (Phase 3 worker,
+`blockpulse-detect` / `blockpulse-detect-loop`):
+
+- **L1 — data integrity:** a failed Phase 2 quality assessment (missing,
+  gapped, stale, or invalid candles) creates a *data-quality* incident via
+  `IncidentService.open_from_quality`, with the quality report as evidence.
+  It is never labelled a market anomaly.
+- **L2 — univariate:** `robust_mad` (median/MAD baseline, threshold 3.5) and
+  `ewma_change_point` (threshold 3.0) over `candle-v1` feature snapshots,
+  scored against same-name history.
+- **L3 — multivariate, conformally calibrated:** seeded IsolationForest
+  (explicit `contamination=0.01`) over aligned feature vectors. Operationally
+  the model is refit each run on the oldest training vectors, calibrated on
+  the most recent pre-batch window (split-conformal, finite-sample
+  correction), and applied to the batch; the persisted `p_value` is the
+  conformal p-value and the row score is `1 - p_value`. Refit-per-run with a
+  fixed seed is deterministic; persisted model artifacts/registry are Phase 4
+  scope. Exchangeability is approximated by the sliding calibration window —
+  read p-values as calibrated ranks against recent history, not guarantees
+  under regime shift.
+
+Incident policy (ensemble gate): an anomaly incident is created only when
+an L3 exceedance (`p <= alpha`, default `0.01`) and at least one L2 detector
+fire on the same candle, **or** an L2 detector fires at critical severity
+(robust z ≥ 8) — an extreme univariate breach pages even when the
+multivariate model ranks the candle as only moderately unusual. L3-only
+exceedances are persisted as scores with their `p_value` but mint no
+incident. Incidents deduplicate on the deterministic fingerprint while an
+active incident exists (partial unique index on
+`incidents.fingerprint` for non-terminal rows); evidence rows are built
+with `EvidencePackageBuilder` and stored on the incident.
 
 All anomaly outputs include detector name/version, score, severity, driver names,
-feature IDs, and quality status. Scores are signals for investigation, not proof
-of malicious activity.
+feature IDs, quality status, and (for L3) the conformal `p_value`. Scores are
+signals for investigation, not proof of malicious activity.
+
+Run detection over a window or continuously (loop keys off the Phase 1
+collection watermark and the `detection_cursors` table):
+
+```bash
+blockpulse-detect --symbol ETHUSDT --interval 1h \
+  --start-date 2026-11-18 --end-date 2026-11-19 --alpha 0.01
+blockpulse-detect-loop
+```
 
 ## Evaluation
 
