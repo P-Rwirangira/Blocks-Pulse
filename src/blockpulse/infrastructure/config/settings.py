@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     binance_max_concurrency: int = Field(default=2, ge=1)
     binance_max_pages_per_cycle: int = Field(default=5, ge=1)
     binance_bootstrap_lookback_days: int = Field(default=2, ge=0)
+    detection_alpha: float = Field(default=0.01, gt=0, le=0.5)
+    detection_poll_seconds: float = Field(default=60, gt=0)
+    detector_train_candles: int = Field(default=1_500, ge=2)
+    detector_calibration_candles: int = Field(default=500, ge=1)
 
 
 @lru_cache(maxsize=1)

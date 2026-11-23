@@ -241,3 +241,43 @@ def test_detection_gap_creates_quality_incident() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+def test_detector_cli_run_creates_incident(monkeypatch, tmp_path) -> None:
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_detector as detector_module
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'detect.db'}"
+    monkeypatch.setenv("BLOCKPULSE_DATABASE_URL", url)
+    get_settings.cache_clear()
+    spike_open = START + timedelta(hours=259)
+    end = START + timedelta(hours=260)
+
+    async def seed() -> None:
+        database = Database(url)
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                await _seed_with_features(session, _candle_series(spike=True))
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(seed())
+        code = asyncio.run(
+            detector_module.run(["ETHUSDT"], "1h", spike_open, end, alpha=0.05, now=end)
+        )
+        assert code == 0
+
+        async def verify() -> None:
+            database = Database(url)
+            try:
+                async with database.sessions() as session:
+                    incidents = await IncidentRepository(session).recent(chain_id=0)
+                    assert len(incidents) == 1
+            finally:
+                await database.close()
+
+        asyncio.run(verify())
+    finally:
+        get_settings.cache_clear()
