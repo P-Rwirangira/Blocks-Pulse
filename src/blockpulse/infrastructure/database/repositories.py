@@ -602,6 +602,37 @@ class FeatureRepository:
         )
         return list(result)
 
+    async def fetch_range(
+        self, entity_id: str, start: datetime, end: datetime
+    ) -> list[FeatureSnapshot]:
+        """Return domain features with ``start <= measured_at < end``, oldest first."""
+
+        result = await self.session.scalars(
+            select(FeatureSnapshotRow)
+            .where(
+                FeatureSnapshotRow.entity_id == entity_id,
+                FeatureSnapshotRow.measured_at >= ensure_utc(start),
+                FeatureSnapshotRow.measured_at < ensure_utc(end),
+            )
+            .order_by(FeatureSnapshotRow.measured_at.asc(), FeatureSnapshotRow.feature_name.asc())
+        )
+        return [
+            FeatureSnapshot(
+                feature_id=row.feature_id,
+                feature_name=row.feature_name,
+                feature_version=row.feature_version,
+                entity_type=row.entity_type,
+                entity_id=row.entity_id,
+                chain_id=row.chain_id,
+                measured_at=ensure_utc(row.measured_at),
+                window_minutes=row.window_minutes,
+                value=row.value,
+                source_observation_ids=row.source_observation_ids,
+                quality_status=row.quality_status,
+            )
+            for row in result
+        ]
+
 
 class AnomalyRepository:
     """Repository for idempotent anomaly detector outputs."""

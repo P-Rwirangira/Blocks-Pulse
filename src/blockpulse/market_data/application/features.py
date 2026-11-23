@@ -17,6 +17,20 @@ from blockpulse.shared.identity import feature_reference
 from blockpulse.shared.time import ensure_utc, interval_delta, interval_minutes
 
 CANDLE_FEATURE_VERSION = "candle-v1"
+CANDLE_FEATURE_NAMES: tuple[str, ...] = (
+    "log_return_1",
+    "range_pct",
+    "body_pct",
+    "realized_vol_24",
+    "volume_z_168",
+    "quote_volume_z_168",
+    "trade_count_z_168",
+    "taker_imbalance",
+    "avg_trade_size",
+    "amihud_24",
+    "volume_ratio_24",
+    "gap_prev",
+)
 REALIZED_VOL_WINDOW = 24
 AMIHUD_WINDOW = 24
 VOLUME_RATIO_WINDOW = 24
