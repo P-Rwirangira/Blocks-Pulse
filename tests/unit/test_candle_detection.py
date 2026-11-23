@@ -1,7 +1,15 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
+from blockpulse.chain_health.application.isolation_forest import IsolationForestDetector
+from blockpulse.chain_health.application.vectorization import build_feature_vectors
 from blockpulse.domain.models import FeatureSnapshot
-from blockpulse.market_data.application.detection import score_univariate, split_features
+from blockpulse.market_data.application.detection import (
+    score_multivariate,
+    score_univariate,
+    split_features,
+)
 from blockpulse.market_data.application.features import CANDLE_FEATURE_NAMES
 from blockpulse.shared.identity import feature_reference
 
@@ -72,3 +80,52 @@ def test_univariate_scoring_empty_inputs() -> None:
     assert score_univariate(_history(), []) == []
     calm = [_feature(30, "volume_z_168", 100.0)]
     assert score_univariate([], calm) == []  # detectors need >=3 history values
+
+
+def _vectors(start: int, count: int, *, spike_at: int | None = None):
+    features = []
+    for index in range(start, start + count):
+        for name_index, name in enumerate(CANDLE_FEATURE_NAMES):
+            value = ((index + name_index) % 3 - 1) * 0.01
+            if index == spike_at:
+                value = 50.0
+            features.append(_feature(index, name, value))
+    return build_feature_vectors(features, CANDLE_FEATURE_NAMES)
+
+
+def test_multivariate_flags_extreme_vector_with_small_p_value() -> None:
+    train = _vectors(0, 60)
+    calibration = _vectors(60, 40)
+    current = _vectors(100, 2, spike_at=101)
+    result = score_multivariate(train, calibration, current, alpha=0.05)
+    normal_time = START + timedelta(hours=100)
+    spike_time = START + timedelta(hours=101)
+    assert result.p_values[spike_time] <= 0.05
+    assert result.p_values[normal_time] > result.p_values[spike_time]
+    assert [row.detected_at for row in result.scores] == [spike_time]
+    row = result.scores[0]
+    assert row.p_value is not None and row.p_value <= 0.05
+    assert row.score == pytest.approx(1.0 - row.p_value)
+    assert row.detector_name == "isolation_forest"
+
+
+def test_multivariate_rejects_bad_alpha_and_tiny_train() -> None:
+    vectors = _vectors(0, 10)
+    with pytest.raises(ValueError, match="alpha"):
+        score_multivariate(vectors, vectors, vectors, alpha=0.9)
+    with pytest.raises(ValueError, match="alpha"):
+        score_multivariate(vectors, vectors, vectors, alpha=0.0)
+    with pytest.raises(ValueError):
+        score_multivariate(vectors[:1], vectors, vectors, alpha=0.05)
+
+
+def test_decision_scores_require_fit_and_align() -> None:
+    detector = IsolationForestDetector(CANDLE_FEATURE_NAMES, contamination=0.05)
+    vectors = _vectors(0, 10)
+    with pytest.raises(RuntimeError, match="must be fitted"):
+        detector.decision_scores(vectors)
+    detector.fit(vectors)
+    scores = detector.decision_scores(vectors)
+    assert len(scores) == len(vectors)
+    assert all(0.0 <= score <= 1.0 for score in scores)
+    assert detector.decision_scores([]) == []

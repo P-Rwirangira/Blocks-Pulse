@@ -18,7 +18,7 @@ class IsolationForestDetector:
     def __init__(
         self,
         feature_names: Sequence[str],
-        contamination: float = "auto",
+        contamination: float | str = "auto",
         random_state: int = 42,
         n_estimators: int = 100,
     ) -> None:
@@ -41,6 +41,21 @@ class IsolationForestDetector:
         self.model.fit(self._matrix(approved))
         self._fitted = True
 
+    def decision_scores(self, vectors: Sequence[FeatureVector]) -> list[float]:
+        """Return a normalized anomaly score in [0, 1] for every vector.
+
+        Scores derive from ``decision_function`` (higher = more normal), so
+        a higher returned score means more anomalous; the mapping is
+        monotone, which is all conformal calibration requires.
+        """
+
+        if not self._fitted:
+            raise RuntimeError("detector must be fitted before detection")
+        if not vectors:
+            return []
+        values = self.model.decision_function(self._matrix(vectors))
+        return [min(1.0, max(0.0, 1 / (1 + exp(float(decision) * 5)))) for decision in values]
+
     def detect(self, vectors: Sequence[FeatureVector]) -> list[AnomalyScore]:
         """Return anomaly scores with the contributing feature IDs attached."""
 
@@ -48,11 +63,10 @@ class IsolationForestDetector:
             raise RuntimeError("detector must be fitted before detection")
         if not vectors:
             return []
-        values = self.model.decision_function(self._matrix(vectors))
+        scores = self.decision_scores(vectors)
         predictions = self.model.predict(self._matrix(vectors))
         results: list[AnomalyScore] = []
-        for vector, decision, prediction in zip(vectors, values, predictions, strict=True):
-            score = min(1.0, max(0.0, 1 / (1 + exp(float(decision) * 5))))
+        for vector, score, prediction in zip(vectors, scores, predictions, strict=True):
             if prediction != -1:
                 continue
             results.append(
