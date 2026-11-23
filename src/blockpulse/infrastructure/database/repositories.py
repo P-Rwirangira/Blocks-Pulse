@@ -6,7 +6,18 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 
-from sqlalchemy import BIGINT, JSON, Boolean, DateTime, Float, Integer, String, select
+from sqlalchemy import (
+    BIGINT,
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    String,
+    select,
+    text,
+)
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import (
@@ -223,6 +234,18 @@ class AnomalyScoreRow(Base):
     drivers: Mapped[list] = mapped_column(JSON)
     feature_ids: Mapped[list] = mapped_column(JSON)
     quality_status: Mapped[str] = mapped_column(String(30))
+    p_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class DetectionCursorRow(Base):
+    """Watermark of the last candle processed by the detector per symbol."""
+
+    __tablename__ = "detection_cursors"
+
+    symbol: Mapped[str] = mapped_column(String(30), primary_key=True)
+    interval: Mapped[str] = mapped_column(String(10), primary_key=True)
+    last_processed_open_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class ModelEvaluationRow(Base):
@@ -249,6 +272,19 @@ class IncidentRow(Base):
     """Operator incident projection with a stable grouping fingerprint."""
 
     __tablename__ = "incidents"
+    __table_args__ = (
+        Index(
+            "uq_incidents_active_fingerprint",
+            "fingerprint",
+            unique=True,
+            postgresql_where=text(
+                "status NOT IN ('resolved', 'suppressed') AND fingerprint IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "status NOT IN ('resolved', 'suppressed') AND fingerprint IS NOT NULL"
+            ),
+        ),
+    )
 
     incident_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     chain_id: Mapped[int] = mapped_column(Integer, index=True)
@@ -592,6 +628,7 @@ class AnomalyRepository:
                     drivers=anomaly.drivers,
                     feature_ids=anomaly.feature_ids,
                     quality_status=anomaly.quality_status,
+                    p_value=anomaly.p_value,
                 )
             )
             inserted += 1
@@ -673,6 +710,19 @@ class IncidentRepository:
 
     async def get(self, incident_id: str) -> IncidentRow | None:
         return await self.session.get(IncidentRow, incident_id)
+
+    async def get_active_by_fingerprint(self, fingerprint: str) -> IncidentRow | None:
+        """Return the non-terminal incident for a fingerprint, if one exists."""
+
+        result = await self.session.scalar(
+            select(IncidentRow)
+            .where(
+                IncidentRow.fingerprint == fingerprint,
+                IncidentRow.status.not_in(["resolved", "suppressed"]),
+            )
+            .limit(1)
+        )
+        return result
 
     async def apply_transition(self, incident: Incident, change: IncidentStatusChange) -> bool:
         """Persist a validated projection update and its audit event atomically."""
@@ -1019,6 +1069,52 @@ class CollectionCursorRepository:
         else:
             current = max(ensure_utc(row.watermark_open_time), watermark)
             row.watermark_open_time = current
+            row.updated_at = ensure_utc(updated_at)
+        await self.session.commit()
+        return current
+
+
+class DetectionCursorRepository:
+    """Repository for monotonic detector processing watermarks."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def get(self, symbol: str, interval: str) -> datetime | None:
+        """Return the last candle open time processed by the detector, if any."""
+
+        row = await self.session.get(
+            DetectionCursorRow, {"symbol": symbol, "interval": interval}
+        )
+        return ensure_utc(row.last_processed_open_time) if row is not None else None
+
+    async def advance(
+        self,
+        symbol: str,
+        interval: str,
+        last_processed_open_time: datetime,
+        *,
+        updated_at: datetime,
+    ) -> datetime:
+        """Move the detection cursor forward (never backward)."""
+
+        processed = ensure_utc(last_processed_open_time)
+        row = await self.session.get(
+            DetectionCursorRow, {"symbol": symbol, "interval": interval}
+        )
+        if row is None:
+            self.session.add(
+                DetectionCursorRow(
+                    symbol=symbol,
+                    interval=interval,
+                    last_processed_open_time=processed,
+                    updated_at=ensure_utc(updated_at),
+                )
+            )
+            current = processed
+        else:
+            current = max(ensure_utc(row.last_processed_open_time), processed)
+            row.last_processed_open_time = current
             row.updated_at = ensure_utc(updated_at)
         await self.session.commit()
         return current

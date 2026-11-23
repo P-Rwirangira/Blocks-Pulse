@@ -189,6 +189,8 @@ class AnomalyScore(BaseModel):
     drivers: list[str] = Field(min_length=1)
     feature_ids: list[str] = Field(min_length=1)
     quality_status: str = "valid"
+    # Conformal p-value when calibrated; None for uncalibrated detectors.
+    p_value: float | None = Field(default=None, ge=0, le=1)
 
 
 class ModelEvaluation(BaseModel):
@@ -225,7 +227,8 @@ class Incident(BaseModel):
     """Operator-facing lifecycle record for an anomaly."""
 
     incident_id: str
-    chain_id: int = Field(gt=0)
+    # Zero denotes a deliberately cross-chain (market-data) scope.
+    chain_id: int = Field(ge=0)
     created_at: datetime
     status: IncidentStatus = IncidentStatus.OPEN
     severity: HealthStatus
