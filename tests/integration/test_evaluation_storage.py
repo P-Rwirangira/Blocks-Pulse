@@ -1,6 +1,8 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from blockpulse.domain.models import BinanceKline, DatasetManifest
 from blockpulse.infrastructure.database.repositories import (
     BinanceKlineRepository,
@@ -154,5 +156,90 @@ def test_evaluate_cli_records_manifest_and_drift(monkeypatch, tmp_path) -> None:
                 await database.close()
 
         asyncio.run(verify())
+    finally:
+        get_settings.cache_clear()
+
+
+def test_evaluate_cli_writes_results_file(monkeypatch, tmp_path) -> None:
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_evaluate as evaluate_module
+    from blockpulse.market_data.application.service import CandleFeatureService
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'eval_out.db'}"
+    monkeypatch.setenv("BLOCKPULSE_DATABASE_URL", url)
+    monkeypatch.setenv("BLOCKPULSE_DETECTOR_TRAIN_CANDLES", "300")
+    monkeypatch.setenv("BLOCKPULSE_DETECTOR_CALIBRATION_CANDLES", "100")
+    get_settings.cache_clear()
+    start = datetime(2026, 11, 18, tzinfo=UTC)
+    end = start + timedelta(hours=1300)
+    output = tmp_path / "RESULTS.md"
+
+    async def seed() -> None:
+        database = Database(url)
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_candles())
+                await CandleFeatureService().build_and_store(
+                    session, "ETHUSDT", "1h", start=start, end=end, now=end
+                )
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(seed())
+        code = asyncio.run(
+            evaluate_module.run(
+                ["ETHUSDT"], "1h", start, end, alpha=0.05, output_path=str(output), now=end
+            )
+        )
+        assert code == 0
+        text = output.read_text(encoding="utf-8")
+        assert "real data" in text
+        assert "Walk-forward folds" in text
+        assert "Known-event study" in text
+    finally:
+        get_settings.cache_clear()
+
+
+def test_evaluate_main_parses_args(monkeypatch) -> None:
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_evaluate as evaluate_module
+
+    seen: dict = {}
+
+    async def fake_run(
+        symbols, interval, start_time, end_time, *, alpha=None, output_path=None, now=None
+    ):
+        seen.update(
+            symbols=symbols, alpha=alpha, output=output_path, start=start_time, end=end_time
+        )
+        return 0
+
+    monkeypatch.setattr(evaluate_module, "run", fake_run)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "blockpulse-evaluate",
+            "--symbol",
+            "ethusdt",
+            "--alpha",
+            "0.025",
+            "--output",
+            "docs/RESULTS.md",
+            "--start-date",
+            "2026-01-01",
+            "--end-date",
+            "2026-01-02",
+        ],
+    )
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            evaluate_module.main()
+        assert excinfo.value.code == 0
+        assert seen["alpha"] == 0.025
+        assert seen["output"] == "docs/RESULTS.md"
+        assert seen["start"] == datetime(2026, 1, 1, tzinfo=UTC)
     finally:
         get_settings.cache_clear()
