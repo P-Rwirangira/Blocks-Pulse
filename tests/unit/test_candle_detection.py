@@ -4,8 +4,9 @@ import pytest
 
 from blockpulse.chain_health.application.isolation_forest import IsolationForestDetector
 from blockpulse.chain_health.application.vectorization import build_feature_vectors
-from blockpulse.domain.models import FeatureSnapshot
+from blockpulse.domain.models import AnomalyScore, FeatureSnapshot, HealthStatus
 from blockpulse.market_data.application.detection import (
+    incident_triggered,
     score_multivariate,
     score_univariate,
     split_features,
@@ -129,3 +130,38 @@ def test_decision_scores_require_fit_and_align() -> None:
     assert len(scores) == len(vectors)
     assert all(0.0 <= score <= 1.0 for score in scores)
     assert detector.decision_scores([]) == []
+
+
+def _score_row(detector: str, severity: HealthStatus, score: float = 0.5) -> AnomalyScore:
+    return AnomalyScore(
+        anomaly_id=f"{detector}-1",
+        detector_name=detector,
+        detector_version="v1",
+        entity_type="market",
+        entity_id="ETHUSDT:1h",
+        chain_id=0,
+        detected_at=START,
+        score=score,
+        severity=severity,
+        drivers=["volume_z_168"],
+        feature_ids=["f-1"],
+        p_value=0.001 if detector == "isolation_forest" else None,
+    )
+
+
+def test_incident_triggered_ensemble_policy() -> None:
+    warning_l2 = _score_row("robust_mad", HealthStatus.WARNING)
+    critical_l2 = _score_row("robust_mad", HealthStatus.CRITICAL, score=0.9)
+    l3 = _score_row("isolation_forest", HealthStatus.WARNING)
+
+    assert incident_triggered([]) is None
+    assert incident_triggered([l3]) is None  # L3 alone: persisted, no incident
+    assert incident_triggered([warning_l2]) is None  # L2 warning alone: no incident
+    combined = incident_triggered([warning_l2, l3])
+    assert combined is not None and combined.detector_name == "robust_mad"
+    bypass = incident_triggered([critical_l2])
+    assert bypass is not None and bypass.severity is HealthStatus.CRITICAL
+    upgraded = incident_triggered(
+        [warning_l2, _score_row("ewma_change_point", HealthStatus.CRITICAL)]
+    )
+    assert upgraded is not None and upgraded.severity is HealthStatus.CRITICAL

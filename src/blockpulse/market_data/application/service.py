@@ -13,7 +13,6 @@ from blockpulse.domain.models import (
     AnomalyScore,
     BinanceKline,
     FeatureSnapshot,
-    HealthStatus,
     IncidentEvidence,
 )
 from blockpulse.incidents.application.evidence import EvidencePackageBuilder
@@ -28,6 +27,7 @@ from blockpulse.infrastructure.database.repositories import (
     kline_quality_report_id,
 )
 from blockpulse.market_data.application.detection import (
+    incident_triggered,
     score_multivariate,
     score_univariate,
     split_features,
@@ -298,29 +298,15 @@ class CandleDetectionService:
             for score in scores:
                 self.metrics.observe_anomaly(score.detector_name, score.severity.value)
 
-        # Ensemble gate: incident when a calibrated L3 exceedance and at
-        # least one L2 detector fire on the same candle, or when an L2
-        # detector fires at critical severity (robust z >= 8): an extreme
-        # univariate breach pages even if the multivariate model ranks the
-        # candle as only moderately unusual.
+        # Ensemble gate (shared with offline evaluation): see
+        # detection.incident_triggered.
         by_time: dict[datetime, list[AnomalyScore]] = defaultdict(list)
         for score in scores:
             by_time[ensure_utc(score.detected_at)].append(score)
         for detected_at in sorted(by_time):
-            rows = by_time[detected_at]
-            l2_rows = [r for r in rows if r.detector_name != "isolation_forest"]
-            has_l3 = any(r.detector_name == "isolation_forest" for r in rows)
-            has_l2_critical = any(r.severity is HealthStatus.CRITICAL for r in l2_rows)
-            if not l2_rows or (not has_l3 and not has_l2_critical):
+            source = incident_triggered(by_time[detected_at])
+            if source is None:
                 continue
-            severity = (
-                HealthStatus.CRITICAL
-                if any(r.severity is HealthStatus.CRITICAL for r in rows)
-                else HealthStatus.WARNING
-            )
-            source = max(l2_rows, key=lambda r: r.score).model_copy(
-                update={"severity": severity}
-            )
             incident = incident_service.open_from_score(source)
             created, deduplicated = await self._create_incident(
                 session, incident_repository, incident

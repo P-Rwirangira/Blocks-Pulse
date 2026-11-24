@@ -51,6 +51,31 @@ def score_univariate(
     ]
 
 
+def incident_triggered(rows: Sequence[AnomalyScore]) -> AnomalyScore | None:
+    """Apply the ensemble incident policy to one candle's detector rows.
+
+    Fires when a calibrated L3 exceedance and at least one L2 detector fire
+    together, or when any L2 detector fires at critical severity. Returns
+    the highest-scoring L2 row (severity upgraded if any row is critical)
+    as the incident source, else ``None``. Shared by the operational worker
+    and offline evaluation so the policy cannot drift between them.
+    """
+
+    l2_rows = [row for row in rows if row.detector_name != "isolation_forest"]
+    if not l2_rows:
+        return None
+    has_l3 = any(row.detector_name == "isolation_forest" for row in rows)
+    has_l2_critical = any(row.severity is HealthStatus.CRITICAL for row in l2_rows)
+    if not has_l3 and not has_l2_critical:
+        return None
+    severity = (
+        HealthStatus.CRITICAL
+        if any(row.severity is HealthStatus.CRITICAL for row in rows)
+        else HealthStatus.WARNING
+    )
+    return max(l2_rows, key=lambda row: row.score).model_copy(update={"severity": severity})
+
+
 @dataclass(frozen=True)
 class MultivariateResult:
     """Calibrated L3 output: exceedance rows plus a p-value per scored candle."""
