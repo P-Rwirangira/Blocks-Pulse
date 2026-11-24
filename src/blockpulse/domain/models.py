@@ -193,6 +193,20 @@ class AnomalyScore(BaseModel):
     p_value: float | None = Field(default=None, ge=0, le=1)
 
 
+class DatasetManifest(BaseModel):
+    """Pin one real dataset snapshot used for evaluation reproducibility."""
+
+    manifest_id: str
+    symbol: str = Field(min_length=1)
+    interval: str = Field(min_length=1)
+    start_time: datetime
+    end_time: datetime
+    row_count: int = Field(ge=0)
+    content_hash: str = Field(min_length=1, max_length=64)
+    fetched_at: datetime
+    source: str = "binance_spot_rest"
+
+
 class ModelEvaluation(BaseModel):
     """Immutable evaluation record for a detector version."""
 

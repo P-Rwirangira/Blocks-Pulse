@@ -33,6 +33,7 @@ from blockpulse.domain.models import (
     AIInteractionAudit,
     AnomalyScore,
     BinanceKline,
+    DatasetManifest,
     FeatureSnapshot,
     HealthMetric,
     HistoricalBlock,
@@ -246,6 +247,22 @@ class DetectionCursorRow(Base):
     interval: Mapped[str] = mapped_column(String(10), primary_key=True)
     last_processed_open_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DatasetManifestRow(Base):
+    """Pinned real dataset snapshot used for evaluation reproducibility."""
+
+    __tablename__ = "dataset_manifests"
+
+    manifest_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(30), index=True)
+    interval: Mapped[str] = mapped_column(String(10), index=True)
+    start_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    end_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    row_count: Mapped[int] = mapped_column(Integer)
+    content_hash: Mapped[str] = mapped_column(String(64), index=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    source: Mapped[str] = mapped_column(String(40))
 
 
 class ModelEvaluationRow(Base):
@@ -1234,6 +1251,49 @@ class KlineQualityRepository:
                 KlineQualityReportRow.interval == interval,
             )
             .order_by(KlineQualityReportRow.checked_at.desc())
+            .limit(limit)
+        )
+        return list(result)
+
+
+class DatasetManifestRepository:
+    """Repository for pinned real-data evaluation manifests."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def add(self, manifest: DatasetManifest) -> bool:
+        if await self.session.get(DatasetManifestRow, manifest.manifest_id) is not None:
+            return False
+        self.session.add(
+            DatasetManifestRow(
+                manifest_id=manifest.manifest_id,
+                symbol=manifest.symbol,
+                interval=manifest.interval,
+                start_time=ensure_utc(manifest.start_time),
+                end_time=ensure_utc(manifest.end_time),
+                row_count=manifest.row_count,
+                content_hash=manifest.content_hash,
+                fetched_at=ensure_utc(manifest.fetched_at),
+                source=manifest.source,
+            )
+        )
+        await self.session.commit()
+        return True
+
+    async def get(self, manifest_id: str) -> DatasetManifestRow | None:
+        return await self.session.get(DatasetManifestRow, manifest_id)
+
+    async def recent(
+        self, symbol: str, interval: str, limit: int = 20
+    ) -> list[DatasetManifestRow]:
+        result = await self.session.scalars(
+            select(DatasetManifestRow)
+            .where(
+                DatasetManifestRow.symbol == symbol,
+                DatasetManifestRow.interval == interval,
+            )
+            .order_by(DatasetManifestRow.fetched_at.desc())
             .limit(limit)
         )
         return list(result)
