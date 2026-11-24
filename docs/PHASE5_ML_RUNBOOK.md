@@ -107,14 +107,47 @@ blockpulse-detect --symbol ETHUSDT --interval 1h \
 blockpulse-detect-loop
 ```
 
-## Evaluation
+## Evaluation (real data only)
 
-Use chronological train, validation, and test partitions. Random splits are not
-allowed. Persist precision, recall, false-positive rate, dataset sizes, detector
-parameters, feature version, and evaluation run ID.
+Evaluation runs on **real backfilled Binance candles only** — no synthetic
+or injected data is generated anywhere in the evaluation path. (Tiny
+handcrafted arrays appear only as unit-test fixtures for pure functions;
+they are never presented as market data.)
 
-Before enabling a detector for operator alerts, review false positives, missed
-events, detection delay, and behavior under stale or incomplete data.
+Protocol (`blockpulse-evaluate`):
+
+1. Backfill real klines and build features first
+   (`blockpulse-backfill-binance`, `blockpulse-build-features`).
+2. The run records a **dataset manifest** (range, row count, SHA-256 over
+   canonical rows) in `dataset_manifests` and pins it in `docs/RESULTS.md`.
+3. **Walk-forward folds:** expanding train → 500-candle calibration →
+   168-candle embargo → 30-day test block, repeated. IsolationForest is
+   fit/calibrated strictly before the embargo boundary; L2 uses pre-block
+   history. Random splits are not allowed.
+4. **Alpha selection on validation folds only:** sweep
+   α ∈ {0.001, 0.005, 0.01, 0.025, 0.05} by alerts/day budget (≤2/day);
+   the final test fold is then reported untouched.
+5. **Label-free metrics:** alerts/day, detector fire rates, and empirical
+   `P(p ≤ α)` vs nominal α per fold (calibration behaviour under real
+   regime shift) — operating rates, **not accuracy**. Precision/recall
+   fields are deliberately not populated for unlabeled folds.
+6. **Known-event study:** documented real stress windows are verified
+   against the stored data itself (returns/volume extremes) before any
+   hit/miss within ±2h is reported — retrospective weak labels, published
+   with misses included.
+7. **Drift:** per-feature PSI between the training reference and the final
+   test window is persisted in `drift_reports`; significant drift is
+   reported, never silently auto-retrained.
+
+```bash
+blockpulse-evaluate --symbol ETHUSDT --symbol BTCUSDT --interval 1h \
+  --start-date 2023-11-18 --end-date 2026-12-16 --output docs/RESULTS.md
+```
+
+Before enabling a detector for operator alerts, review false-positive
+volume per regime, missed known events, calibration drift, and behavior
+under stale or incomplete data. See `docs/MODEL_CARD.md` and
+`docs/RESULTS.md` for the current measured numbers.
 
 ## Phase 5 completion checklist
 
@@ -128,3 +161,7 @@ events, detection delay, and behavior under stale or incomplete data.
 - [x] Persisted anomaly scores
 - [x] Time-aware evaluation and model evaluation records
 - [x] Detector execution service
+- [x] Real-data walk-forward evaluation with embargo (`blockpulse-evaluate`)
+- [x] Dataset manifests pinning the exact real rows behind each result
+- [x] Known-event weak-label study verified against stored data
+- [x] Per-feature PSI drift reports persisted per evaluation run

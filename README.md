@@ -79,6 +79,11 @@ EWMA change-point, and conformally calibrated IsolationForest whose
 false-alarm rate is set by an explicit alpha policy) run in
 `blockpulse-detect`/`blockpulse-detect-loop`, persist versioned anomaly
 scores with p-values, and create deduplicated incidents with evidence.
+Phase 4 evaluates that detector on **real backfilled data only**:
+walk-forward folds with embargo, alpha selected on validation folds by an
+alerts/day budget, a data-verified known-event study, per-feature PSI
+drift, and a pinned dataset manifest behind every number in
+`docs/RESULTS.md` / `docs/MODEL_CARD.md`.
 Phase 5 now provides the first end-to-end ML foundation: traceable features,
 deterministic baselines, a seeded multivariate detector, persisted anomaly scores,
 and time-aware evaluation records. Phase 6 now adds deterministic incident
