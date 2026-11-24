@@ -1,18 +1,20 @@
 """Layered anomaly scoring over stored candle features.
 
-L2 univariate detectors (robust MAD and EWMA change-point) are reused from
-``chain_health`` unchanged: they operate on ``FeatureSnapshot`` sequences
-and emit traceable ``AnomalyScore`` rows. L3 calibrated multivariate
+L2 univariate detectors (robust MAD and EWMA change-point) replicate the
+``chain_health`` implementations' semantics exactly (same thresholds,
+scores, severities, and anomaly IDs) with history statistics precomputed
+once per run instead of per current feature. L3 calibrated multivariate
 scoring lives in this module as well (see ``score_multivariate``).
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from math import sqrt
+from statistics import median
 
-from blockpulse.chain_health.application.baseline import detect_robust_anomalies
+from blockpulse.chain_health.application.baseline import BASELINE_VERSION
 from blockpulse.chain_health.application.conformal import ConformalCalibrator
-from blockpulse.chain_health.application.ewma import detect_change_point_anomalies
 from blockpulse.chain_health.application.isolation_forest import IsolationForestDetector
 from blockpulse.domain.models import AnomalyScore, FeatureSnapshot, FeatureVector, HealthStatus
 from blockpulse.market_data.application.features import CANDLE_FEATURE_NAMES
@@ -40,15 +42,107 @@ def score_univariate(
     *,
     mad_threshold: float = MAD_THRESHOLD,
     ewma_threshold: float = EWMA_THRESHOLD,
+    ewma_alpha: float = 0.2,
 ) -> list[AnomalyScore]:
-    """Run the MAD and EWMA detectors of ``current`` against ``history``."""
+    """Run MAD + EWMA detectors, precomputing history statistics once.
 
+    Semantics (thresholds, scores, severities, anomaly IDs) match
+    ``chain_health.application.baseline.detect_robust_anomalies`` and
+    ``ewma.detect_change_point_anomalies`` exactly; only the repeated
+    per-feature history reductions are hoisted out of the per-current loop.
+    """
+
+    if mad_threshold <= 0 or ewma_threshold <= 0:
+        raise ValueError("thresholds must be positive")
+    if not 0 < ewma_alpha <= 1:
+        raise ValueError("alpha must be in (0, 1]")
     if not current:
         return []
-    return [
-        *detect_robust_anomalies(current, history, threshold=mad_threshold),
-        *detect_change_point_anomalies(current, history, threshold=ewma_threshold),
-    ]
+
+    grouped: dict[tuple[str, str], list[float]] = {}
+    for feature in sorted(history, key=lambda f: ensure_utc(f.measured_at)):
+        grouped.setdefault((feature.entity_id, feature.feature_name), []).append(
+            float(feature.value)
+        )
+    # (center, mad, ewma_baseline, mean, pstdev) per feature, computed once.
+    stats: dict[tuple[str, str], tuple[float, float, float, float, float]] = {}
+    for key, values in grouped.items():
+        if len(values) < 3:
+            continue
+        center = median(values)
+        mad = median([abs(value - center) for value in values])
+        baseline = values[0]
+        for value in values[1:]:
+            baseline = ewma_alpha * value + (1 - ewma_alpha) * baseline
+        mean = sum(values) / len(values)
+        variance = sum((value - mean) ** 2 for value in values) / len(values)
+        stats[key] = (center, mad, baseline, mean, sqrt(variance))
+
+    mad_results: list[AnomalyScore] = []
+    ewma_results: list[AnomalyScore] = []
+    for feature in current:
+        entry = stats.get((feature.entity_id, feature.feature_name))
+        if entry is None:
+            continue
+        center, mad, baseline, _mean, deviation = entry
+        value = float(feature.value)
+        if mad == 0:
+            z_score = 0.0 if value == center else float("inf")
+        else:
+            z_score = abs(value - center) / (1.4826 * mad)
+        if z_score >= mad_threshold:
+            score = 1.0 if z_score == float("inf") else min(1.0, z_score / 10)
+            mad_results.append(
+                AnomalyScore(
+                    anomaly_id=feature_reference(
+                        "robust_anomaly",
+                        BASELINE_VERSION,
+                        feature.feature_id,
+                        feature.measured_at.isoformat(),
+                        0,
+                    ),
+                    detector_name="robust_mad",
+                    detector_version=BASELINE_VERSION,
+                    entity_type=feature.entity_type,
+                    entity_id=feature.entity_id,
+                    chain_id=feature.chain_id,
+                    detected_at=feature.measured_at,
+                    score=score,
+                    severity=HealthStatus.CRITICAL if score >= 0.8 else HealthStatus.WARNING,
+                    drivers=[feature.feature_name],
+                    feature_ids=[feature.feature_id],
+                    quality_status=feature.quality_status,
+                )
+            )
+        if deviation == 0:
+            units = 0.0 if value == baseline else float("inf")
+        else:
+            units = abs(value - baseline) / deviation
+        if units >= ewma_threshold:
+            score = 1.0 if units == float("inf") else min(1.0, units / 10)
+            ewma_results.append(
+                AnomalyScore(
+                    anomaly_id=feature_reference(
+                        "ewma_change_point",
+                        "ewma-v1",
+                        feature.feature_id,
+                        feature.measured_at.isoformat(),
+                        0,
+                    ),
+                    detector_name="ewma_change_point",
+                    detector_version="ewma-v1",
+                    entity_type=feature.entity_type,
+                    entity_id=feature.entity_id,
+                    chain_id=feature.chain_id,
+                    detected_at=feature.measured_at,
+                    score=score,
+                    severity=HealthStatus.CRITICAL if score >= 0.8 else HealthStatus.WARNING,
+                    drivers=[feature.feature_name],
+                    feature_ids=[feature.feature_id],
+                    quality_status=feature.quality_status,
+                )
+            )
+    return [*mad_results, *ewma_results]
 
 
 def incident_triggered(rows: Sequence[AnomalyScore]) -> AnomalyScore | None:

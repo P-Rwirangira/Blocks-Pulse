@@ -77,7 +77,35 @@ def test_univariate_scoring_quiet_for_typical_values() -> None:
     assert score_univariate(history, current) == []
 
 
-def test_univariate_scoring_empty_inputs() -> None:
+def test_score_univariate_matches_legacy_detectors() -> None:
+    from blockpulse.chain_health.application.baseline import detect_robust_anomalies
+    from blockpulse.chain_health.application.ewma import detect_change_point_anomalies
+
+    history = _history()
+    current = [
+        _feature(30, name, 20.0 if name == "volume_z_168" else 0.5)
+        for name in CANDLE_FEATURE_NAMES
+    ]
+    legacy = [
+        *detect_robust_anomalies(current, history, threshold=3.5),
+        *detect_change_point_anomalies(current, history, threshold=3.0),
+    ]
+    fast = score_univariate(history, current)
+
+    def key(row):
+        return (
+            row.detector_name,
+            row.anomaly_id,
+            round(row.score, 9),
+            row.severity,
+            tuple(row.drivers),
+        )
+
+    assert sorted(map(key, fast)) == sorted(map(key, legacy))
+    assert fast  # the spike must actually fire in both implementations
+
+
+def test_score_univariate_empty_inputs() -> None:
     assert score_univariate(_history(), []) == []
     calm = [_feature(30, "volume_z_168", 100.0)]
     assert score_univariate([], calm) == []  # detectors need >=3 history values

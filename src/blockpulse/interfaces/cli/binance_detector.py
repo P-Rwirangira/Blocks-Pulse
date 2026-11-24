@@ -127,10 +127,11 @@ async def run_forever() -> None:
                                 f"symbol={symbol.upper()} interval={interval} "
                                 f"candles={result.candles_seen} "
                                 f"scores_written={result.scores_written} "
-                                f"incidents_created={result.incidents_created}"
+                                f"incidents_created={result.incidents_created}",
+                                flush=True,
                             )
             except Exception as exc:  # keep the worker alive; next cycle retries
-                print(f"detection_cycle_failed={type(exc).__name__}: {exc}")
+                print(f"detection_cycle_failed={type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(settings.detection_poll_seconds)
     finally:
         await database.close()

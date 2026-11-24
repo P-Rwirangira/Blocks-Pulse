@@ -9,6 +9,7 @@ is then reported untouched. No synthetic candles are generated anywhere.
 import argparse
 import asyncio
 import json
+from bisect import bisect_left, bisect_right
 from datetime import UTC, date, datetime, timedelta
 
 from blockpulse.infrastructure.config.settings import get_settings
@@ -57,7 +58,7 @@ async def _evaluate_symbol(
         symbol, interval, start_time, end_time
     )
     if not candles:
-        print(f"symbol={symbol} interval={interval} skipped=no_real_candles")
+        print(f"symbol={symbol} interval={interval} skipped=no_real_candles", flush=True)
         return None
     manifest = build_manifest(candles, fetched_at=checked_at)
     await DatasetManifestRepository(session).add(manifest)
@@ -65,7 +66,10 @@ async def _evaluate_symbol(
     entity_id = f"{symbol}:{interval}"
     features = await FeatureRepository(session).fetch_range(entity_id, start_time, end_time)
     if not features:
-        print(f"symbol={symbol} interval={interval} skipped=no_features_run_build_features")
+        print(
+            f"symbol={symbol} interval={interval} skipped=no_features_run_build_features",
+            flush=True,
+        )
         return None
 
     step = interval_delta(interval)
@@ -79,9 +83,26 @@ async def _evaluate_symbol(
         embargo_candles=168,
     )
     if not folds:
-        print(f"symbol={symbol} interval={interval} skipped=insufficient_history_for_folds")
+        print(
+            f"symbol={symbol} interval={interval} skipped=insufficient_history_for_folds",
+            flush=True,
+        )
         return None
 
+    # Features arrive ascending by measured_at; slice each fold's window
+    # instead of rescanning the whole series per fold.
+    times = [ensure_utc(f.measured_at) for f in features]
+
+    def _fold_features(fold) -> list:
+        lo = bisect_left(times, fold.train_start)
+        hi = bisect_right(times, fold.test_end)
+        return features[lo:hi]
+
+    print(
+        f"[{symbol}] evaluating candles={len(candles)} features={len(features)} "
+        f"folds={len(folds)}",
+        flush=True,
+    )
     sweep: list[tuple[float, float]] = []
     chosen_alpha = alpha
     if chosen_alpha is None:
@@ -89,20 +110,36 @@ async def _evaluate_symbol(
         # same p-values, so the sweep never refits a model per alpha.
         validation_folds = folds[:-1] or folds
         totals: dict[float, float] = dict.fromkeys(ALPHA_SWEEP, 0.0)
-        for fold in validation_folds:
+        for position, fold in enumerate(validation_folds, start=1):
             per_alpha = evaluate_fold_sweep(
-                fold, features, interval=interval, alphas=ALPHA_SWEEP
+                fold, _fold_features(fold), interval=interval, alphas=ALPHA_SWEEP
             )
             for candidate, fold_metrics in per_alpha.items():
                 totals[candidate] += fold_metrics.alerts_per_day
+            print(
+                f"[{symbol}] sweep fold {position}/{len(validation_folds)} "
+                f"test_start={fold.test_start.date()} "
+                f"alerts@0.01={per_alpha[0.01].alerts}",
+                flush=True,
+            )
         sweep = [
             (candidate, totals[candidate] / len(validation_folds)) for candidate in ALPHA_SWEEP
         ]
         chosen_alpha = _select_alpha(sweep)
+        print(f"[{symbol}] chosen_alpha={chosen_alpha} sweep={sweep}", flush=True)
 
-    metrics = tuple(
-        evaluate_fold(fold, features, interval=interval, alpha=chosen_alpha) for fold in folds
-    )
+    metrics_list = []
+    for fold in folds:
+        fold_metrics = evaluate_fold(
+            fold, _fold_features(fold), interval=interval, alpha=chosen_alpha
+        )
+        metrics_list.append(fold_metrics)
+        print(
+            f"[{symbol}] fold {fold.index} test_start={fold.test_start.date()} "
+            f"alerts={fold_metrics.alerts} alerts_per_day={fold_metrics.alerts_per_day:.2f}",
+            flush=True,
+        )
+    metrics = tuple(metrics_list)
     alert_timestamps = [t for m in metrics for t in m.alert_timestamps]
     events = study_known_events(candles, alert_timestamps)
 
@@ -120,13 +157,15 @@ async def _evaluate_symbol(
         f"symbol={symbol} interval={interval} manifest={manifest.manifest_id[:12]} "
         f"hash={manifest.content_hash[:12]} rows={manifest.row_count} folds={len(folds)} "
         f"alpha={chosen_alpha} test_alerts_per_day={test_metrics.alerts_per_day:.2f} "
-        f"drift_significant={sum(1 for d in drift_reports if d.level == 'significant')}"
+        f"drift_significant={sum(1 for d in drift_reports if d.level == 'significant')}",
+        flush=True,
     )
     for event_result in events:
         if event_result.verified:
             print(
                 f"event={event_result.event.name} verified=True hit={event_result.hit} "
-                f"evidence={event_result.evidence}"
+                f"evidence={event_result.evidence}",
+                flush=True,
             )
     return SymbolEvaluation(
         manifest_id=manifest.manifest_id,
@@ -178,7 +217,7 @@ async def run(
             report = render_results_report(results, interval=interval, generated_at=checked_at)
             with open(output_path, "w", encoding="utf-8") as handle:
                 handle.write(report)
-            print(f"wrote={output_path}")
+            print(f"wrote={output_path}", flush=True)
         return 0
     finally:
         await database.close()
