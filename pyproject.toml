@@ -39,6 +39,7 @@ blockpulse-collect-binance-loop = "blockpulse.interfaces.cli.binance_collector:w
 blockpulse-build-features = "blockpulse.interfaces.cli.binance_features:main"
 blockpulse-detect = "blockpulse.interfaces.cli.binance_detector:main"
 blockpulse-detect-loop = "blockpulse.interfaces.cli.binance_detector:worker_main"
+blockpulse-evaluate = "blockpulse.interfaces.cli.binance_evaluate:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/blockpulse"]

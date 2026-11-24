@@ -1,10 +1,12 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from blockpulse.domain.models import DatasetManifest
+from blockpulse.domain.models import BinanceKline, DatasetManifest
 from blockpulse.infrastructure.database.repositories import (
+    BinanceKlineRepository,
     Database,
     DatasetManifestRepository,
+    DriftReportRepository,
 )
 
 
@@ -74,3 +76,83 @@ def test_drift_reports_are_idempotent() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+def _seed_candles(count: int = 1300) -> list[BinanceKline]:
+    start = datetime(2026, 11, 18, tzinfo=UTC)
+    candles = []
+    for index in range(count):
+        open_time = start + timedelta(hours=index)
+        close = 100.0 * (1.0005**index)
+        volume = 100.0 + (index % 7)
+        candles.append(
+            BinanceKline(
+                symbol="ETHUSDT",
+                interval="1h",
+                open_time=open_time,
+                close_time=open_time + timedelta(hours=1) - timedelta(milliseconds=1),
+                open_price=close * 0.999,
+                high_price=close * 1.002,
+                low_price=close * 0.998,
+                close_price=close,
+                volume=volume,
+                quote_volume=volume * close,
+                trade_count=50,
+                taker_buy_volume=volume * 0.55,
+                taker_buy_quote_volume=volume * close * 0.55,
+                collected_at=open_time + timedelta(hours=1),
+                raw_payload=[index],
+            )
+        )
+    return candles
+
+
+def test_evaluate_cli_records_manifest_and_drift(monkeypatch, tmp_path) -> None:
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_evaluate as evaluate_module
+    from blockpulse.market_data.application.service import CandleFeatureService
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'eval.db'}"
+    monkeypatch.setenv("BLOCKPULSE_DATABASE_URL", url)
+    monkeypatch.setenv("BLOCKPULSE_DETECTOR_TRAIN_CANDLES", "300")
+    monkeypatch.setenv("BLOCKPULSE_DETECTOR_CALIBRATION_CANDLES", "100")
+    get_settings.cache_clear()
+    start = datetime(2026, 11, 18, tzinfo=UTC)
+    end = start + timedelta(hours=1300)
+
+    async def seed() -> None:
+        database = Database(url)
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_candles())
+                await CandleFeatureService().build_and_store(
+                    session, "ETHUSDT", "1h", start=start, end=end, now=end
+                )
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(seed())
+        code = asyncio.run(
+            evaluate_module.run(["ETHUSDT"], "1h", start, end, alpha=0.05, now=end)
+        )
+        assert code == 0
+
+        async def verify() -> None:
+            database = Database(url)
+            try:
+                async with database.sessions() as session:
+                    manifests = await DatasetManifestRepository(session).recent(
+                        "ETHUSDT", "1h"
+                    )
+                    assert len(manifests) == 1
+                    assert manifests[0].row_count == 1300
+                    drift = await DriftReportRepository(session).recent("ETHUSDT:1h")
+                    assert drift  # one row per feature present in both windows
+            finally:
+                await database.close()
+
+        asyncio.run(verify())
+    finally:
+        get_settings.cache_clear()
