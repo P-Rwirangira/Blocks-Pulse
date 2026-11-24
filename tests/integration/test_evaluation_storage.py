@@ -39,3 +39,38 @@ def test_dataset_manifests_are_idempotent() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+def test_drift_reports_are_idempotent() -> None:
+    from datetime import timedelta
+
+    from blockpulse.infrastructure.database.repositories import DriftReportRepository
+    from blockpulse.market_data.application.drift import FeatureDriftReport
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        start = datetime(2026, 11, 18, tzinfo=UTC)
+        report = FeatureDriftReport(
+            entity_id="ETHUSDT:1h",
+            feature_name="volume_z_168",
+            reference_start=start,
+            reference_end=start + timedelta(days=30),
+            current_start=start + timedelta(days=31),
+            current_end=start + timedelta(days=61),
+            psi=0.42,
+            level="significant",
+            computed_at=start + timedelta(days=62),
+        )
+        try:
+            async with database.sessions() as session:
+                repository = DriftReportRepository(session)
+                assert await repository.add(report) is True
+                assert await repository.add(report) is False
+                rows = await repository.recent("ETHUSDT:1h")
+                assert len(rows) == 1
+                assert rows[0].level == "significant"
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())

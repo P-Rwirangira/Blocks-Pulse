@@ -44,6 +44,7 @@ from blockpulse.domain.models import (
     QuarantinedKline,
     RpcObservation,
 )
+from blockpulse.market_data.application.drift import FeatureDriftReport
 from blockpulse.market_data.application.quality import KlineQualityReport
 from blockpulse.shared.time import ensure_utc
 
@@ -1294,6 +1295,77 @@ class DatasetManifestRepository:
                 DatasetManifestRow.interval == interval,
             )
             .order_by(DatasetManifestRow.fetched_at.desc())
+            .limit(limit)
+        )
+        return list(result)
+
+
+class DriftReportRow(Base):
+    """Persisted PSI drift result for one feature and window pair."""
+
+    __tablename__ = "drift_reports"
+
+    drift_report_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    entity_id: Mapped[str] = mapped_column(String(160), index=True)
+    feature_name: Mapped[str] = mapped_column(String(100), index=True)
+    reference_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reference_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    current_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    current_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    psi: Mapped[float] = mapped_column(Float)
+    level: Mapped[str] = mapped_column(String(30))
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+def drift_report_id(report: FeatureDriftReport) -> str:
+    """Build a stable identity for one feature/window drift computation."""
+
+    value = "|".join(
+        [
+            report.entity_id,
+            report.feature_name,
+            ensure_utc(report.reference_start).isoformat(),
+            ensure_utc(report.reference_end).isoformat(),
+            ensure_utc(report.current_start).isoformat(),
+            ensure_utc(report.current_end).isoformat(),
+            ensure_utc(report.computed_at).isoformat(),
+        ]
+    )
+    return sha256(value.encode()).hexdigest()
+
+
+class DriftReportRepository:
+    """Repository for idempotent feature drift reports."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def add(self, report: FeatureDriftReport) -> bool:
+        key = drift_report_id(report)
+        if await self.session.get(DriftReportRow, key) is not None:
+            return False
+        self.session.add(
+            DriftReportRow(
+                drift_report_id=key,
+                entity_id=report.entity_id,
+                feature_name=report.feature_name,
+                reference_start=ensure_utc(report.reference_start),
+                reference_end=ensure_utc(report.reference_end),
+                current_start=ensure_utc(report.current_start),
+                current_end=ensure_utc(report.current_end),
+                psi=report.psi,
+                level=report.level,
+                computed_at=ensure_utc(report.computed_at),
+            )
+        )
+        await self.session.commit()
+        return True
+
+    async def recent(self, entity_id: str, limit: int = 50) -> list[DriftReportRow]:
+        result = await self.session.scalars(
+            select(DriftReportRow)
+            .where(DriftReportRow.entity_id == entity_id)
+            .order_by(DriftReportRow.computed_at.desc())
             .limit(limit)
         )
         return list(result)
