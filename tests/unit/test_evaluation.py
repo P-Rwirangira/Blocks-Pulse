@@ -3,7 +3,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from blockpulse.domain.models import FeatureSnapshot
-from blockpulse.market_data.application.evaluation import evaluate_fold, generate_folds
+from blockpulse.market_data.application.evaluation import (
+    FoldMetrics,
+    SymbolEvaluation,
+    evaluate_fold,
+    generate_folds,
+    render_results_report,
+)
+from blockpulse.market_data.application.events import KNOWN_EVENTS, EventStudyResult
 from blockpulse.market_data.application.features import CANDLE_FEATURE_NAMES
 from blockpulse.shared.identity import feature_reference
 
@@ -99,3 +106,46 @@ def test_evaluate_fold_clean_block_has_no_alerts() -> None:
     metrics = evaluate_fold(folds[0], _features(400), interval="1h", alpha=0.05)
     assert metrics.alerts == 0
     assert metrics.alerts_per_day == 0.0
+
+
+def test_render_results_report_includes_manifest_folds_and_events() -> None:
+    fold = FoldMetrics(
+        fold_index=0,
+        test_start=START,
+        test_end=START + timedelta(days=30),
+        candles_scored=720,
+        alerts=3,
+        alerts_per_day=0.1,
+        l2_fire_timestamps=5,
+        l3_exceedances=7,
+        empirical_p_rate=0.01,
+        alert_timestamps=(),
+    )
+    event_result = EventStudyResult(
+        event=KNOWN_EVENTS[0],
+        verified=True,
+        evidence="candles=12 max_abs_log_return=0.061",
+        hit=False,
+        first_alert_at=None,
+    )
+    evaluation = SymbolEvaluation(
+        manifest_id="m" * 64,
+        content_hash="h" * 64,
+        row_count=27000,
+        chosen_alpha=0.01,
+        sweep=((0.01, 0.5), (0.05, 3.2)),
+        folds=(fold,),
+        events=(event_result,),
+        drift_significant=2,
+        drift_features=12,
+    )
+    report = render_results_report(
+        [("ETHUSDT", evaluation)], interval="1h", generated_at=START
+    )
+    assert "real data" in report
+    assert "not accuracy" in report
+    assert "m" * 64 in report and "h" * 64 in report
+    assert "| 0 |" in report and "0.10" in report
+    assert "2024-08-05 global selloff" in report
+    assert "miss" not in report  # hit=False renders as the boolean, no euphemisms
+    assert "| false |" in report

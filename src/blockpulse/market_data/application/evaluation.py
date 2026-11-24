@@ -24,6 +24,7 @@ from blockpulse.market_data.application.detection import (
     score_multivariate,
     score_univariate,
 )
+from blockpulse.market_data.application.events import EventStudyResult
 from blockpulse.market_data.application.features import CANDLE_FEATURE_NAMES
 from blockpulse.shared.time import ensure_utc, interval_delta
 
@@ -250,3 +251,95 @@ def evaluate_fold(
         ),
         alert_timestamps=alert_times,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolEvaluation:
+    """Everything one symbol's evaluation run measured."""
+
+    manifest_id: str
+    content_hash: str
+    row_count: int
+    chosen_alpha: float
+    sweep: tuple[tuple[float, float], ...]
+    folds: tuple[FoldMetrics, ...]
+    events: tuple[EventStudyResult, ...]
+    drift_significant: int
+    drift_features: int = 0
+
+
+def render_results_report(
+    results: Sequence[tuple[str, SymbolEvaluation]],
+    *,
+    interval: str,
+    generated_at: datetime,
+) -> str:
+    """Render the markdown RESULTS report from measured symbol evaluations."""
+
+    lines = [
+        "# BlockPulse evaluation results (real data)",
+        "",
+        f"Generated: {ensure_utc(generated_at).isoformat()}",
+        "",
+        "> Computed from stored real Binance candles only. Alert counts are "
+        "operating rates on unlabeled data, **not accuracy**; the known-event "
+        "study is a retrospective weak-label sanity check. No synthetic or "
+        "injected candles are used anywhere in this evaluation.",
+        "",
+    ]
+    for symbol, evaluation in results:
+        lines += [
+            f"## {symbol} ({interval})",
+            "",
+            f"- Manifest: `{evaluation.manifest_id}`",
+            f"- Content hash: `{evaluation.content_hash}`",
+            f"- Real candles: {evaluation.row_count}",
+            f"- Chosen alpha: {evaluation.chosen_alpha}",
+            f"- Drift: {evaluation.drift_significant} of {evaluation.drift_features} "
+            "features significant (PSI >= 0.25) in the final window",
+            "",
+        ]
+        if evaluation.sweep:
+            lines += [
+                "### Alpha sweep (validation folds, alerts/day)",
+                "",
+                "| alpha | validation alerts/day |",
+                "|---:|---:|",
+            ]
+            lines += [
+                f"| {alpha} | {per_day:.2f} |" for alpha, per_day in evaluation.sweep
+            ]
+            lines.append("")
+        lines += [
+            "### Walk-forward folds",
+            "",
+            "| fold | test_start | test_end | candles | alerts | alerts/day | "
+            "L3 exceedances | empirical P(p<=alpha) |",
+            "|---:|---|---|---:|---:|---:|---:|---:|",
+        ]
+        for fold in evaluation.folds:
+            rate = (
+                "n/a"
+                if fold.empirical_p_rate is None
+                else f"{fold.empirical_p_rate:.3f}"
+            )
+            lines.append(
+                f"| {fold.fold_index} | {fold.test_start.isoformat()} | "
+                f"{fold.test_end.isoformat()} | {fold.candles_scored} | {fold.alerts} | "
+                f"{fold.alerts_per_day:.2f} | {fold.l3_exceedances} | {rate} |"
+            )
+        lines += [
+            "",
+            "### Known-event study (weak labels)",
+            "",
+            "| event | verified_in_data | alert_hit | evidence |",
+            "|---|---|---|---|",
+        ]
+        for event_result in evaluation.events:
+            hit = "n/a" if event_result.hit is None else str(event_result.hit).lower()
+            lines.append(
+                f"| {event_result.event.name} | {str(event_result.verified).lower()} "
+                f"| {hit} | {event_result.evidence} |"
+            )
+        lines.append("")
+    return "\n".join(lines)

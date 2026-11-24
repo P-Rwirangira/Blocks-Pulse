@@ -9,7 +9,6 @@ is then reported untouched. No synthetic candles are generated anywhere.
 import argparse
 import asyncio
 import json
-from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
 from blockpulse.infrastructure.config.settings import get_settings
@@ -22,31 +21,17 @@ from blockpulse.infrastructure.database.repositories import (
 )
 from blockpulse.market_data.application.drift import compute_feature_drift
 from blockpulse.market_data.application.evaluation import (
-    FoldMetrics,
+    SymbolEvaluation,
     build_manifest,
     evaluate_fold,
     generate_folds,
 )
-from blockpulse.market_data.application.events import EventStudyResult, study_known_events
+from blockpulse.market_data.application.events import study_known_events
 from blockpulse.shared.time import ensure_utc, interval_delta
 
 ALPHA_SWEEP = (0.001, 0.005, 0.01, 0.025, 0.05)
 ALERT_BUDGET_PER_DAY = 2.0
 TEST_BLOCK_DAYS = 30
-
-
-@dataclass(frozen=True)
-class SymbolEvaluation:
-    """Everything one symbol's evaluation run measured."""
-
-    manifest_id: str
-    content_hash: str
-    row_count: int
-    chosen_alpha: float
-    sweep: tuple[tuple[float, float], ...]
-    folds: tuple[FoldMetrics, ...]
-    events: tuple[EventStudyResult, ...]
-    drift_significant: int
 
 
 def _select_alpha(sweep: list[tuple[float, float]]) -> float:
@@ -145,6 +130,7 @@ async def _evaluate_symbol(
         folds=metrics,
         events=tuple(events),
         drift_significant=sum(1 for d in drift_reports if d.level == "significant"),
+        drift_features=len(drift_reports),
     )
 
 
