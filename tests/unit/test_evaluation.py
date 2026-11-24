@@ -129,6 +129,25 @@ def test_sweep_matches_single_alpha_and_is_monotone() -> None:
     assert counts == sorted(counts)
 
 
+def test_evaluate_fold_with_capped_history_still_flags_spike() -> None:
+    folds = generate_folds(
+        _timestamps(400),
+        train_candles=100,
+        calibration_candles=50,
+        test_candles=50,
+        embargo_candles=10,
+    )
+    metrics = evaluate_fold(
+        folds[0],
+        _features(400, spike_at=170),
+        interval="1h",
+        alpha=0.05,
+        history_candles=60,
+    )
+    assert metrics.alerts >= 1
+    assert START + timedelta(hours=170) in metrics.alert_timestamps
+
+
 def test_render_results_report_includes_manifest_folds_and_events() -> None:
     fold = FoldMetrics(
         fold_index=0,

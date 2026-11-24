@@ -195,12 +195,16 @@ def _fold_base(
     *,
     interval: str,
     contamination: float,
+    history_candles: int = 2200,
 ) -> _FoldBase:
     step = interval_delta(interval)
+    # Cap history to the same lookback the operational worker fetches
+    # (train + calibration + buffer candles before the batch). This keeps
+    # evaluation faithful to production scoring and bounds per-fold cost
+    # instead of reprocessing an ever-expanding history.
+    window_start = max(fold.train_start, fold.test_start - step * history_candles)
     windowed = [
-        f
-        for f in features
-        if fold.train_start <= ensure_utc(f.measured_at) <= fold.test_end
+        f for f in features if window_start <= ensure_utc(f.measured_at) <= fold.test_end
     ]
     ordered = sorted(windowed, key=lambda f: (ensure_utc(f.measured_at), f.feature_name))
     history = [f for f in ordered if ensure_utc(f.measured_at) < fold.test_start]
@@ -297,6 +301,7 @@ def evaluate_fold(
     interval: str,
     alpha: float = 0.01,
     contamination: float = 0.01,
+    history_candles: int = 2200,
 ) -> FoldMetrics:
     """Score one fold's test block with the operational ensemble policy.
 
@@ -306,7 +311,10 @@ def evaluate_fold(
     no ground-truth labels these are operating rates, not accuracy.
     """
 
-    base = _fold_base(fold, features, interval=interval, contamination=contamination)
+    base = _fold_base(
+        fold, features, interval=interval, contamination=contamination,
+        history_candles=history_candles,
+    )
     return _metrics_for_alpha(fold, base, alpha)
 
 
@@ -317,10 +325,14 @@ def evaluate_fold_sweep(
     interval: str,
     alphas: Sequence[float],
     contamination: float = 0.01,
+    history_candles: int = 2200,
 ) -> dict[float, FoldMetrics]:
     """Score a fold once and derive metrics for every alpha (no refitting)."""
 
-    base = _fold_base(fold, features, interval=interval, contamination=contamination)
+    base = _fold_base(
+        fold, features, interval=interval, contamination=contamination,
+        history_candles=history_candles,
+    )
     return {alpha: _metrics_for_alpha(fold, base, alpha) for alpha in alphas}
 
 
