@@ -24,6 +24,7 @@ from blockpulse.market_data.application.evaluation import (
     SymbolEvaluation,
     build_manifest,
     evaluate_fold,
+    evaluate_fold_sweep,
     generate_folds,
 )
 from blockpulse.market_data.application.events import study_known_events
@@ -84,13 +85,19 @@ async def _evaluate_symbol(
     sweep: list[tuple[float, float]] = []
     chosen_alpha = alpha
     if chosen_alpha is None:
+        # Each validation fold is scored once; alphas are derived from the
+        # same p-values, so the sweep never refits a model per alpha.
         validation_folds = folds[:-1] or folds
-        for candidate in ALPHA_SWEEP:
-            rates = [
-                evaluate_fold(fold, features, interval=interval, alpha=candidate).alerts_per_day
-                for fold in validation_folds
-            ]
-            sweep.append((candidate, sum(rates) / len(rates)))
+        totals: dict[float, float] = dict.fromkeys(ALPHA_SWEEP, 0.0)
+        for fold in validation_folds:
+            per_alpha = evaluate_fold_sweep(
+                fold, features, interval=interval, alphas=ALPHA_SWEEP
+            )
+            for candidate, fold_metrics in per_alpha.items():
+                totals[candidate] += fold_metrics.alerts_per_day
+        sweep = [
+            (candidate, totals[candidate] / len(validation_folds)) for candidate in ALPHA_SWEEP
+        ]
         chosen_alpha = _select_alpha(sweep)
 
     metrics = tuple(

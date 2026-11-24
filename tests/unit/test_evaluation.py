@@ -7,6 +7,7 @@ from blockpulse.market_data.application.evaluation import (
     FoldMetrics,
     SymbolEvaluation,
     evaluate_fold,
+    evaluate_fold_sweep,
     generate_folds,
     render_results_report,
 )
@@ -106,6 +107,26 @@ def test_evaluate_fold_clean_block_has_no_alerts() -> None:
     metrics = evaluate_fold(folds[0], _features(400), interval="1h", alpha=0.05)
     assert metrics.alerts == 0
     assert metrics.alerts_per_day == 0.0
+
+
+def test_sweep_matches_single_alpha_and_is_monotone() -> None:
+    folds = generate_folds(
+        _timestamps(400),
+        train_candles=100,
+        calibration_candles=50,
+        test_candles=50,
+        embargo_candles=10,
+    )
+    features = _features(400, spike_at=170)
+    swept = evaluate_fold_sweep(
+        folds[0], features, interval="1h", alphas=(0.001, 0.01, 0.05, 0.5)
+    )
+    single = evaluate_fold(folds[0], features, interval="1h", alpha=0.05)
+    assert swept[0.05].alerts == single.alerts
+    assert swept[0.05].alert_timestamps == single.alert_timestamps
+    assert swept[0.05].empirical_p_rate == single.empirical_p_rate
+    counts = [swept[a].alerts for a in (0.001, 0.01, 0.05, 0.5)]
+    assert counts == sorted(counts)
 
 
 def test_render_results_report_includes_manifest_folds_and_events() -> None:

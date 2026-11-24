@@ -18,14 +18,17 @@ from blockpulse.domain.models import (
     BinanceKline,
     DatasetManifest,
     FeatureSnapshot,
+    FeatureVector,
+    HealthStatus,
 )
 from blockpulse.market_data.application.detection import (
+    calibrate_multivariate,
     incident_triggered,
-    score_multivariate,
     score_univariate,
 )
 from blockpulse.market_data.application.events import EventStudyResult
 from blockpulse.market_data.application.features import CANDLE_FEATURE_NAMES
+from blockpulse.shared.identity import feature_reference
 from blockpulse.shared.time import ensure_utc, interval_delta
 
 
@@ -174,6 +177,119 @@ class FoldMetrics:
     alert_timestamps: tuple[datetime, ...]
 
 
+
+@dataclass(frozen=True, slots=True)
+class _FoldBase:
+    """Alpha-independent scores for one fold, computed exactly once."""
+
+    l2_scores: tuple[AnomalyScore, ...]
+    p_values: dict[datetime, float]
+    vectors_by_time: dict[datetime, FeatureVector]
+    scored_times: frozenset[datetime]
+    span_days: float
+
+
+def _fold_base(
+    fold: EvaluationFold,
+    features: Sequence[FeatureSnapshot],
+    *,
+    interval: str,
+    contamination: float,
+) -> _FoldBase:
+    step = interval_delta(interval)
+    windowed = [
+        f
+        for f in features
+        if fold.train_start <= ensure_utc(f.measured_at) <= fold.test_end
+    ]
+    ordered = sorted(windowed, key=lambda f: (ensure_utc(f.measured_at), f.feature_name))
+    history = [f for f in ordered if ensure_utc(f.measured_at) < fold.test_start]
+    current = [
+        f for f in ordered if fold.test_start <= ensure_utc(f.measured_at) <= fold.test_end
+    ]
+    l2_scores = tuple(score_univariate(history, current))
+
+    vectors = build_feature_vectors(ordered, CANDLE_FEATURE_NAMES)
+    train_vectors = [v for v in vectors if ensure_utc(v.measured_at) < fold.calibration_start]
+    calibration_vectors = [
+        v
+        for v in vectors
+        if fold.calibration_start <= ensure_utc(v.measured_at) <= fold.calibration_end
+    ]
+    test_vectors = [
+        v for v in vectors if fold.test_start <= ensure_utc(v.measured_at) <= fold.test_end
+    ]
+    p_values: dict[datetime, float] = {}
+    if len(train_vectors) >= 2 and calibration_vectors and test_vectors:
+        p_values = calibrate_multivariate(
+            train_vectors,
+            calibration_vectors,
+            test_vectors,
+            contamination=contamination,
+        )
+    span_seconds = (fold.test_end - fold.test_start + step).total_seconds()
+    return _FoldBase(
+        l2_scores=l2_scores,
+        p_values=p_values,
+        vectors_by_time={ensure_utc(v.measured_at): v for v in test_vectors},
+        scored_times=frozenset(ensure_utc(f.measured_at) for f in current),
+        span_days=max(span_seconds / 86_400, 1e-9),
+    )
+
+
+def _l3_row(vector: FeatureVector, p_value: float) -> AnomalyScore:
+    return AnomalyScore(
+        anomaly_id=feature_reference(
+            "isolation_forest",
+            "iforest-v1",
+            vector.vector_id,
+            ensure_utc(vector.measured_at).isoformat(),
+            0,
+        ),
+        detector_name="isolation_forest",
+        detector_version="iforest-v1",
+        entity_type=vector.entity_type,
+        entity_id=vector.entity_id,
+        chain_id=vector.chain_id,
+        detected_at=ensure_utc(vector.measured_at),
+        score=1.0 - p_value,
+        severity=HealthStatus.CRITICAL if p_value <= 0.001 else HealthStatus.WARNING,
+        drivers=list(CANDLE_FEATURE_NAMES),
+        feature_ids=list(vector.feature_ids.values()),
+        quality_status=vector.quality_status,
+        p_value=p_value,
+    )
+
+
+def _metrics_for_alpha(fold: EvaluationFold, base: _FoldBase, alpha: float) -> FoldMetrics:
+    by_time: dict[datetime, list[AnomalyScore]] = defaultdict(list)
+    for score in base.l2_scores:
+        by_time[ensure_utc(score.detected_at)].append(score)
+    for detected_at, p_value in base.p_values.items():
+        if p_value <= alpha:
+            by_time[detected_at].append(_l3_row(base.vectors_by_time[detected_at], p_value))
+    alert_times = tuple(
+        detected_at
+        for detected_at in sorted(by_time)
+        if incident_triggered(by_time[detected_at]) is not None
+    )
+    exceedances = sum(1 for p in base.p_values.values() if p <= alpha)
+    return FoldMetrics(
+        fold_index=fold.index,
+        test_start=fold.test_start,
+        test_end=fold.test_end,
+        candles_scored=len(base.scored_times),
+        alerts=len(alert_times),
+        alerts_per_day=len(alert_times) / base.span_days,
+        l2_fire_timestamps=len(
+            {ensure_utc(s.detected_at) for s in base.l2_scores}
+        ),
+        l3_exceedances=exceedances,
+        empirical_p_rate=exceedances / len(base.p_values) if base.p_values else None,
+        alert_timestamps=alert_times,
+    )
+
+
 def evaluate_fold(
     fold: EvaluationFold,
     features: Sequence[FeatureSnapshot],
@@ -190,67 +306,22 @@ def evaluate_fold(
     no ground-truth labels these are operating rates, not accuracy.
     """
 
-    step = interval_delta(interval)
-    ordered = sorted(features, key=lambda f: (ensure_utc(f.measured_at), f.feature_name))
-    history = [f for f in ordered if ensure_utc(f.measured_at) < fold.test_start]
-    current = [
-        f for f in ordered if fold.test_start <= ensure_utc(f.measured_at) <= fold.test_end
-    ]
-    scores: list[AnomalyScore] = score_univariate(history, current)
+    base = _fold_base(fold, features, interval=interval, contamination=contamination)
+    return _metrics_for_alpha(fold, base, alpha)
 
-    vectors = build_feature_vectors(ordered, CANDLE_FEATURE_NAMES)
-    train_vectors = [v for v in vectors if ensure_utc(v.measured_at) < fold.calibration_start]
-    calibration_vectors = [
-        v
-        for v in vectors
-        if fold.calibration_start <= ensure_utc(v.measured_at) <= fold.calibration_end
-    ]
-    test_vectors = [
-        v for v in vectors if fold.test_start <= ensure_utc(v.measured_at) <= fold.test_end
-    ]
-    p_values: dict[datetime, float] = {}
-    if len(train_vectors) >= 2 and calibration_vectors and test_vectors:
-        multivariate = score_multivariate(
-            train_vectors,
-            calibration_vectors,
-            test_vectors,
-            alpha=alpha,
-            contamination=contamination,
-        )
-        scores.extend(multivariate.scores)
-        p_values = multivariate.p_values
 
-    by_time: dict[datetime, list[AnomalyScore]] = defaultdict(list)
-    for score in scores:
-        by_time[ensure_utc(score.detected_at)].append(score)
-    alert_times = tuple(
-        detected_at
-        for detected_at in sorted(by_time)
-        if incident_triggered(by_time[detected_at]) is not None
-    )
-    scored_times = {ensure_utc(f.measured_at) for f in current}
-    span_seconds = (fold.test_end - fold.test_start + step).total_seconds()
-    days = max(span_seconds / 86_400, 1e-9)
-    return FoldMetrics(
-        fold_index=fold.index,
-        test_start=fold.test_start,
-        test_end=fold.test_end,
-        candles_scored=len(scored_times),
-        alerts=len(alert_times),
-        alerts_per_day=len(alert_times) / days,
-        l2_fire_timestamps=sum(
-            1
-            for rows in by_time.values()
-            if any(r.detector_name != "isolation_forest" for r in rows)
-        ),
-        l3_exceedances=sum(1 for p in p_values.values() if p <= alpha),
-        empirical_p_rate=(
-            sum(1 for p in p_values.values() if p <= alpha) / len(p_values)
-            if p_values
-            else None
-        ),
-        alert_timestamps=alert_times,
-    )
+def evaluate_fold_sweep(
+    fold: EvaluationFold,
+    features: Sequence[FeatureSnapshot],
+    *,
+    interval: str,
+    alphas: Sequence[float],
+    contamination: float = 0.01,
+) -> dict[float, FoldMetrics]:
+    """Score a fold once and derive metrics for every alpha (no refitting)."""
+
+    base = _fold_base(fold, features, interval=interval, contamination=contamination)
+    return {alpha: _metrics_for_alpha(fold, base, alpha) for alpha in alphas}
 
 
 @dataclass(frozen=True, slots=True)

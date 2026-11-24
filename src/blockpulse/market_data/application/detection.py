@@ -84,6 +84,34 @@ class MultivariateResult:
     p_values: dict[datetime, float]
 
 
+def calibrate_multivariate(
+    train: Sequence[FeatureVector],
+    calibration: Sequence[FeatureVector],
+    current: Sequence[FeatureVector],
+    *,
+    contamination: float = 0.01,
+    random_state: int = 42,
+) -> dict[datetime, float]:
+    """Fit IsolationForest once and return a conformal p-value per current vector.
+
+    P-values do not depend on any alert alpha, so callers sweeping alpha can
+    reuse one calibration instead of refitting per alpha value.
+    """
+
+    detector = IsolationForestDetector(
+        CANDLE_FEATURE_NAMES,
+        contamination=contamination,
+        random_state=random_state,
+    )
+    detector.fit(train)
+    calibrator = ConformalCalibrator.fit(detector.decision_scores(calibration))
+    current_scores = detector.decision_scores(current)
+    return {
+        ensure_utc(vector.measured_at): calibrator.p_value(normalized)
+        for vector, normalized in zip(current, current_scores, strict=True)
+    }
+
+
 def score_multivariate(
     train: Sequence[FeatureVector],
     calibration: Sequence[FeatureVector],
@@ -101,33 +129,25 @@ def score_multivariate(
 
     if not 0 < alpha <= 0.5:
         raise ValueError("alpha must be in (0, 0.5]")
-    detector = IsolationForestDetector(
-        CANDLE_FEATURE_NAMES,
-        contamination=contamination,
-        random_state=random_state,
+    p_values = calibrate_multivariate(
+        train, calibration, current, contamination=contamination, random_state=random_state
     )
-    detector.fit(train)
-    calibrator = ConformalCalibrator.fit(detector.decision_scores(calibration))
-    current_scores = detector.decision_scores(current)
-
-    p_values: dict[datetime, float] = {}
     rows: list[AnomalyScore] = []
-    for vector, normalized in zip(current, current_scores, strict=True):
-        p_value = calibrator.p_value(normalized)
-        p_values[ensure_utc(vector.measured_at)] = p_value
+    for vector in current:
+        p_value = p_values[ensure_utc(vector.measured_at)]
         if p_value > alpha:
             continue
         rows.append(
             AnomalyScore(
                 anomaly_id=feature_reference(
-                    detector.name,
-                    detector.version,
+                    IsolationForestDetector.name,
+                    IsolationForestDetector.version,
                     vector.vector_id,
                     ensure_utc(vector.measured_at).isoformat(),
                     0,
                 ),
-                detector_name=detector.name,
-                detector_version=detector.version,
+                detector_name=IsolationForestDetector.name,
+                detector_version=IsolationForestDetector.version,
                 entity_type=vector.entity_type,
                 entity_id=vector.entity_id,
                 chain_id=vector.chain_id,
