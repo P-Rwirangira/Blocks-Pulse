@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     detector_calibration_candles: int = Field(default=500, ge=1)
     feature_build_interval_seconds: float = Field(default=3_600, gt=0)
     feature_build_window_days: int = Field(default=2, ge=0)
+    ai_api_key: str | None = None
+    ai_model: str = ""
+    ai_base_url: str = "https://api.openai.com/v1"
+    investigation_api_key: str | None = None
 
 
 @lru_cache(maxsize=1)

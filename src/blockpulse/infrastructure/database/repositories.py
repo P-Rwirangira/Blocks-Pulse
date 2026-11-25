@@ -36,6 +36,7 @@ from blockpulse.domain.models import (
     DatasetManifest,
     FeatureSnapshot,
     HealthMetric,
+    HealthStatus,
     HistoricalBlock,
     Incident,
     IncidentEvidence,
@@ -692,6 +693,30 @@ class AnomalyRepository:
             .limit(limit)
         )
         return list(result)
+
+    async def get(self, anomaly_id: str) -> AnomalyScore | None:
+        """Return one persisted anomaly score as a domain object, if present."""
+
+        row = await self.session.get(AnomalyScoreRow, anomaly_id)
+        if row is None:
+            return None
+        return AnomalyScore(
+            anomaly_id=row.anomaly_id,
+            detector_name=row.detector_name,
+            detector_version=row.detector_version,
+            entity_type=row.entity_type,
+            entity_id=row.entity_id,
+            chain_id=row.chain_id,
+            detected_at=ensure_utc(row.detected_at),
+            score=row.score,
+            severity=row.severity
+            if isinstance(row.severity, HealthStatus)
+            else HealthStatus(row.severity),
+            drivers=list(row.drivers),
+            feature_ids=list(row.feature_ids),
+            quality_status=row.quality_status,
+            p_value=row.p_value,
+        )
 
 
 class EvaluationRepository:
