@@ -3,7 +3,7 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0014_collection_cursors_quarantine"
+revision = "0014_cursors_quarantine"
 down_revision = "0013_binance_klines"
 branch_labels = None
 depends_on = None
