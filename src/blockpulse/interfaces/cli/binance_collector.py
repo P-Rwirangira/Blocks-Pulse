@@ -122,7 +122,8 @@ async def collect_once(
             print(
                 f"symbol={normalized} interval={interval} pages={pages} written={written} "
                 f"quarantined={quarantined_total} "
-                f"watermark={watermark.isoformat() if watermark else None}"
+                f"watermark={watermark.isoformat() if watermark else None}",
+                flush=True,
             )
             return written
 
@@ -135,12 +136,15 @@ async def collect_once(
         for symbol, result in zip(symbols, results, strict=True):
             if isinstance(result, Exception):
                 failures.append(result)
-                print(f"symbol={str(symbol).upper()} failed={type(result).__name__}: {result}")
+                print(
+                    f"symbol={str(symbol).upper()} failed={type(result).__name__}: {result}",
+                    flush=True,
+                )
             else:
                 total_written += result
         if failures:
             raise RuntimeError(f"Binance collection failed for {len(failures)} symbol(s)")
-        print(f"symbols={len(symbols)} interval={interval} written={total_written}")
+        print(f"symbols={len(symbols)} interval={interval} written={total_written}", flush=True)
         return total_written
     finally:
         if own_client:
@@ -170,7 +174,7 @@ async def collect_forever() -> None:
                 metrics.observe_collection(written, (time.perf_counter() - started) * 1000)
             except Exception as exc:  # keep the worker alive; next cycle retries the source
                 metrics.observe_binance_failure()
-                print(f"binance_collection_failed={type(exc).__name__}: {exc}")
+                print(f"binance_collection_failed={type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(settings.collection_interval_seconds)
     finally:
         await client.aclose()

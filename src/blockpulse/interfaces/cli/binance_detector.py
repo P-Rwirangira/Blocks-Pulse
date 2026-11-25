@@ -79,7 +79,8 @@ async def run(
                     f"candles={result.candles_seen} scores_written={result.scores_written} "
                     f"incidents_created={result.incidents_created} "
                     f"incidents_deduplicated={result.incidents_deduplicated} "
-                    f"quality_valid={result.quality.valid}"
+                    f"quality_valid={result.quality.valid}",
+                    flush=True,
                 )
         return 0
     finally:
