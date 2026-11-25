@@ -228,3 +228,70 @@ def test_features_detector_and_quality_tools() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+def test_template_investigation_is_grounded_and_audited() -> None:
+    from blockpulse.incidents.application.investigation import IncidentInvestigationService
+    from blockpulse.infrastructure.database.repositories import AIInteractionAuditRepository
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                incident, score, _package, _feature = await _seed(session)
+                service = IncidentInvestigationService()
+                response = await service.investigate(
+                    session, incident.incident_id, now=DETECTED + timedelta(hours=2)
+                )
+                assert response.grounded is True
+                assert len(response.claims) >= 2
+                assert all(claim.evidence_ids for claim in response.claims)
+                assert response.unknowns  # root-cause unknown always disclosed
+
+                audits = await AIInteractionAuditRepository(session).recent(
+                    incident.incident_id
+                )
+                assert len(audits) == 1
+                assert audits[0].validation_state == "accepted"
+                assert "market.window_summary" in audits[0].tool_calls
+                assert audits[0].prompt_hash  # hash only; no prompt content stored
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
+
+
+def test_investigation_missing_incident_and_missing_score() -> None:
+    from blockpulse.domain.models import HealthStatus, Incident, IncidentStatus
+    from blockpulse.incidents.application.investigation import IncidentInvestigationService
+
+    async def scenario() -> None:
+        database = Database("sqlite+aiosqlite:///:memory:")
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                service = IncidentInvestigationService()
+                with pytest.raises(LookupError):
+                    await service.investigate(session, "inc-missing", now=DETECTED)
+
+                orphan = Incident(
+                    incident_id="inc-orphan",
+                    chain_id=0,
+                    created_at=DETECTED,
+                    status=IncidentStatus.OPEN,
+                    severity=HealthStatus.WARNING,
+                    title="market anomaly on ETHUSDT:1h",
+                    anomaly_event_id="evt-without-score",
+                )
+                await IncidentRepository(session).add(orphan)
+                response = await service.investigate(
+                    session, "inc-orphan", now=DETECTED + timedelta(hours=1)
+                )
+                assert response.claims == []
+                assert response.grounded is False
+                assert response.unknowns
+        finally:
+            await database.close()
+
+    asyncio.run(scenario())
