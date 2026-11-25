@@ -1,8 +1,13 @@
 """Incident application services."""
 
-from .evidence import EvidencePackageBuilder
+from .ai_evaluation import (
+    AIValidationCase,
+    AIValidationEvaluator,
+    AIValidationResult,
+    load_validation_cases,
+)
 from .ai_validation import AIResponseValidator
-from .ai_evaluation import AIValidationCase, AIValidationEvaluator, AIValidationResult
+from .evidence import EvidencePackageBuilder
 from .service import IncidentService
 from .tools import ReadOnlyToolRegistry, ToolRequest, ToolResult, package_tool_registry
 
@@ -12,6 +17,7 @@ __all__ = [
     "AIValidationCase",
     "AIValidationEvaluator",
     "AIValidationResult",
+    "load_validation_cases",
     "IncidentService",
     "ReadOnlyToolRegistry",
     "ToolRequest",

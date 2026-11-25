@@ -1,13 +1,14 @@
 """Deterministic regression cases for the grounded AI safety boundary."""
 
+import json
 from collections.abc import Sequence
+from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 
 from blockpulse.domain.models import AIInvestigationResponse, EvidencePackage
 
-from .ai_validation import AIResponseValidator
-from .ai_validation import AIValidationMetricsSink
+from .ai_validation import AIResponseValidator, AIValidationMetricsSink
 
 
 class AIValidationCase(BaseModel):
@@ -51,4 +52,13 @@ class AIValidationEvaluator:
                 valid = False
             if valid != case.expected_valid:
                 failed.append(case.name)
-        return AIValidationResult(total=len(cases), passed=len(cases) - len(failed), failed_cases=failed)
+        return AIValidationResult(
+            total=len(cases), passed=len(cases) - len(failed), failed_cases=failed
+        )
+
+
+def load_validation_cases(path: str | Path) -> list[AIValidationCase]:
+    """Load golden validator cases from a JSON file (list of case objects)."""
+
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return TypeAdapter(list[AIValidationCase]).validate_python(raw)
