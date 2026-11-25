@@ -2,10 +2,37 @@
 
 ## Startup
 
-1. Configure Binance symbols and the database URL in `.env`.
-2. Run `blockpulse-migrate` against a shared or production database.
-3. Start `blockpulse-collect-binance-loop` for continuous kline collection.
-4. Start the API and verify `/healthz` and `/readyz`.
+Docker Compose runs the full runtime (from the repo root, with `.env`
+configured from `.env.example`):
+
+```bash
+docker compose up -d --build
+```
+
+Services and startup order:
+
+1. `postgres` — database (health-gated).
+2. `migrate` — one-shot `blockpulse-migrate`; every worker/API service
+   waits for `service_completed_successfully`, so no worker races schema
+   creation. (The API image also migrates idempotently on boot.)
+3. `blockpulse-collector` (`blockpulse-collect-binance-loop`, metrics :8001)
+   — incremental kline collection from the collection watermark.
+4. `blockpulse-features` (`blockpulse-build-features-loop`, metrics :8003)
+   — builds quality reports + `candle-v1` features for a trailing
+   `BLOCKPULSE_FEATURE_BUILD_WINDOW_DAYS` window every
+   `BLOCKPULSE_FEATURE_BUILD_INTERVAL_SECONDS`.
+5. `blockpulse-detector` (`blockpulse-detect-loop`, metrics :8002) — polls
+   the collection watermark every `BLOCKPULSE_DETECTION_POLL_SECONDS` and
+   scores newly collected candles.
+6. `blockpulse` API (:8000), `prometheus` (:9090, scrapes API + all three
+   workers), `grafana` (:3000).
+
+Without Docker, run the same order manually: `blockpulse-migrate`, then
+`blockpulse-collect-binance-loop`, `blockpulse-build-features-loop`,
+`blockpulse-detect-loop`, and `uvicorn blockpulse.interfaces.http.app:app`.
+Verify `/healthz` and `/readyz` on the API. Backfill historical data with
+`blockpulse-backfill-binance` before the first feature build if you need
+history beyond the collector bootstrap window.
 
 ## Watermark collection semantics
 

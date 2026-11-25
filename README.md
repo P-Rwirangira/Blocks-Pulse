@@ -11,12 +11,15 @@ The active MVP uses Binance public Spot market data only. It stores normalized c
 ```powershell
 python -m pip install -e ".[dev]"
 Copy-Item .env.example .env
-docker compose up -d postgres
-blockpulse-migrate
-blockpulse-collect-binance-loop
-blockpulse-backfill-binance --symbol ETHUSDT --interval 1h --start-date 2023-11-18
-uvicorn blockpulse.api:app --reload
+docker compose up -d --build   # postgres, migrate, collector, features, detector, API, Prometheus, Grafana
 ```
+
+Without Docker, run the same order manually: `blockpulse-migrate`, then
+`blockpulse-collect-binance-loop`, `blockpulse-build-features-loop`,
+`blockpulse-detect-loop`, `blockpulse-backfill-binance --symbol ETHUSDT
+--interval 1h --start-date 2023-11-18` (historical data), and
+`uvicorn blockpulse.api:app --reload`. See `docs/PHASE4_RUNBOOK.md` for the
+full runtime topology.
 
 Binance public market-data endpoints do not require an API key. Tests use deterministic fixtures and SQLite, so they do not require live market access.
 

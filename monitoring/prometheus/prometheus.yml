@@ -11,3 +11,11 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets: ["blockpulse-collector:8001"]
+  - job_name: blockpulse-detector
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["blockpulse-detector:8002"]
+  - job_name: blockpulse-features
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["blockpulse-features:8003"]
