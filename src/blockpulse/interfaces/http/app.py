@@ -2,23 +2,29 @@
 
 from datetime import UTC, datetime
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from blockpulse.domain.models import (
+    AIInvestigationResponse,
+    BinanceKline,
     Incident,
     IncidentStatus,
-    BinanceKline,
 )
-from blockpulse.infrastructure.config.settings import get_settings
-from blockpulse.infrastructure.database.repositories import (
-    Database,
-    IncidentRepository,
-    BinanceKlineRepository,
+from blockpulse.incidents.application.investigation import (
+    IncidentInvestigationService,
+    Investigator,
+    build_investigator,
 )
 from blockpulse.incidents.application.service import IncidentService
+from blockpulse.infrastructure.config.settings import get_settings
+from blockpulse.infrastructure.database.repositories import (
+    BinanceKlineRepository,
+    Database,
+    IncidentRepository,
+)
 from blockpulse.infrastructure.observability import MetricsRegistry
 
 
@@ -33,13 +39,16 @@ class IncidentTransitionRequest(BaseModel):
 def create_app(
     database: Database | None = None,
     metrics: MetricsRegistry | None = None,
+    investigator: Investigator | None = None,
 ) -> FastAPI:
-    """Create the API application with an injectable database dependency."""
+    """Create the API application with injectable database/investigator."""
 
     settings = get_settings()
     app = FastAPI(title="BlockPulse API", version="0.1.0")
+    app.state.settings = settings
     app.state.database = database or Database(settings.database_url)
     app.state.metrics = metrics or MetricsRegistry()
+    app.state.investigator = investigator or build_investigator(settings)
 
     @app.middleware("http")
     async def collect_http_metrics(request, call_next):
@@ -189,10 +198,42 @@ def create_app(
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             if not await repository.apply_transition(updated, change):
                 raise HTTPException(status_code=409, detail="incident changed concurrently")
-        return {"incident_id": updated.incident_id, "status": updated.status, "change_id": change.change_id}
+        return {
+            "incident_id": updated.incident_id,
+            "status": updated.status,
+            "change_id": change.change_id,
+        }
+
+    @app.post(
+        "/api/v1/incidents/{incident_id}/investigate",
+        response_model=AIInvestigationResponse,
+    )
+    async def investigate_incident(
+        incident_id: str, request: Request
+    ) -> AIInvestigationResponse:
+        """Run a grounded AI investigation (template or configured LLM).
+
+        When ``BLOCKPULSE_INVESTIGATION_API_KEY`` is set, callers must send
+        it as the ``X-API-Key`` header. The response is either validated
+        against the evidence package or an explicit abstention.
+        """
+
+        expected_key = app.state.settings.investigation_api_key
+        if expected_key and request.headers.get("x-api-key") != expected_key:
+            raise HTTPException(status_code=401, detail="invalid or missing API key")
+        service = IncidentInvestigationService(
+            app.state.investigator, metrics=app.state.metrics
+        )
+        try:
+            async with app.state.database.sessions() as session:
+                return await service.investigate(session, incident_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="incident not found") from exc
 
     @app.get("/api/v1/markets/{symbol}/klines", response_model=list[BinanceKline])
-    async def market_klines(symbol: str, interval: str = "1h", limit: int = Query(500, ge=1, le=1_000)) -> list[BinanceKline]:
+    async def market_klines(
+        symbol: str, interval: str = "1h", limit: int = Query(500, ge=1, le=1_000)
+    ) -> list[BinanceKline]:
         normalized_symbol = symbol.upper()
         async with app.state.database.sessions() as session:
             rows = await BinanceKlineRepository(session).recent(normalized_symbol, interval, limit)

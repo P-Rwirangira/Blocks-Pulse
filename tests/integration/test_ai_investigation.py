@@ -295,3 +295,77 @@ def test_investigation_missing_incident_and_missing_score() -> None:
             await database.close()
 
     asyncio.run(scenario())
+
+
+def _seeded_database() -> tuple[Database, str]:
+    database = Database("sqlite+aiosqlite:///:memory:")
+
+    async def seed() -> str:
+        await database.create_schema()
+        async with database.sessions() as session:
+            incident, _score, _package, _feature = await _seed(session)
+            return incident.incident_id
+
+    incident_id = asyncio.run(seed())
+    return database, incident_id
+
+
+def test_investigate_endpoint_returns_grounded_response() -> None:
+    from fastapi.testclient import TestClient
+
+    from blockpulse.interfaces.http.app import create_app
+
+    database, incident_id = _seeded_database()
+    try:
+        client = TestClient(create_app(database))
+        response = client.post(f"/api/v1/incidents/{incident_id}/investigate")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["grounded"] is True
+        assert body["claims"]
+        assert all(claim["evidence_ids"] for claim in body["claims"])
+    finally:
+        asyncio.run(database.close())
+
+
+def test_investigate_endpoint_missing_incident_404() -> None:
+    from fastapi.testclient import TestClient
+
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.http.app import create_app
+
+    get_settings.cache_clear()
+    database, _incident_id = _seeded_database()
+    try:
+        client = TestClient(create_app(database))
+        response = client.post("/api/v1/incidents/inc-nope/investigate")
+        assert response.status_code == 404
+    finally:
+        asyncio.run(database.close())
+        get_settings.cache_clear()
+
+
+def test_investigate_endpoint_requires_api_key_when_configured(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.http.app import create_app
+
+    monkeypatch.setenv("BLOCKPULSE_INVESTIGATION_API_KEY", "secret123")
+    get_settings.cache_clear()
+    database, incident_id = _seeded_database()
+    try:
+        client = TestClient(create_app(database))
+        assert client.post(f"/api/v1/incidents/{incident_id}/investigate").status_code == 401
+        wrong = client.post(
+            f"/api/v1/incidents/{incident_id}/investigate", headers={"X-API-Key": "nope"}
+        )
+        assert wrong.status_code == 401
+        right = client.post(
+            f"/api/v1/incidents/{incident_id}/investigate",
+            headers={"X-API-Key": "secret123"},
+        )
+        assert right.status_code == 200, right.text
+    finally:
+        asyncio.run(database.close())
+        get_settings.cache_clear()
