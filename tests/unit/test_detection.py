@@ -179,7 +179,7 @@ def test_ai_response_validator_requires_grounded_claims_and_quality_disclosure()
         incident_id=incident.incident_id,
         summary="The detector found an anomaly.",
         claims=[AIClaim(text="The score was 0.7.", evidence_ids=[anomaly_evidence.evidence_id], numeric_value=0.7)],
-        confidence=0.8,
+        confidence=0.5,  # capped: the package carries a quality warning
         unknowns=["Root cause is unknown."],
     )
     validated = AIResponseValidator().validate(response, package)
@@ -209,7 +209,7 @@ def test_ai_validation_evaluator_covers_unsafe_response_cases() -> None:
 
     evidence_id = package.evidence[0].evidence_id
     valid = AIInvestigationResponse(
-        incident_id=incident.incident_id, summary="Observed anomaly.", confidence=0.8,
+        incident_id=incident.incident_id, summary="Observed anomaly.", confidence=0.5,
         unknowns=["Root cause unknown."],
         claims=[AIClaim(text="Score is 0.7", evidence_ids=[evidence_id], numeric_value=0.7)],
     )
