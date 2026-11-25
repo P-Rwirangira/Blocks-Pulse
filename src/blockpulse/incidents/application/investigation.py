@@ -8,13 +8,15 @@ validated response or an explicit abstention. Validation failures never
 reach the caller as if they were findings.
 """
 
+import json
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from blockpulse.domain.models import (
@@ -35,6 +37,9 @@ from blockpulse.infrastructure.database.repositories import (
     KlineQualityRepository,
 )
 from blockpulse.shared.time import ensure_utc
+
+if TYPE_CHECKING:
+    from blockpulse.infrastructure.config.settings import Settings
 
 from .ai_validation import AIResponseValidator, AIValidationMetricsSink
 from .evidence import EvidencePackageBuilder
@@ -332,3 +337,147 @@ class IncidentInvestigationService:
                 created_at=checked_at,
             )
         )
+
+
+_SYSTEM_PROMPT = """You investigate one market-data incident using only the tools
+and evidence provided.
+Reply with ONE JSON object per step, either:
+- {"tool_call": {"tool_name": "<tool>", "arguments": {...}}}
+- or a final response with incident_id, summary, claims (text,
+  evidence_ids, numeric_value), possible_explanations, confidence, unknowns
+Allowed tools: incident.summary {}, incident.evidence {"evidence_id": "..."},
+market.window_summary {"symbol","interval","start","end"},
+market.candles {"symbol","interval","start","end","limit"},
+features.latest {}, detector.evidence {}, quality.status {"symbol","interval"}.
+Rules: every claim must cite evidence_ids from the package or tool results;
+every number in claim text must exactly match a number in the cited
+payloads; never assert a root cause or malicious intent; if evidence is
+insufficient, reply with claims=[] and unknowns explaining why."""
+
+
+class LlmInvestigator:
+    """OpenAI-compatible chat investigator with a bounded tool loop.
+
+    The model may request read-only tools one at a time (validated and
+    executed by our code); its final structured response is validated by
+    the caller against the evidence package before anything is shown.
+    """
+
+    name = "llm_investigator"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout_seconds: float = 30.0,
+        max_tool_calls: int = MAX_TOOL_CALLS,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.version = model
+        self.base_url = base_url.rstrip("/")
+        self._transport = transport
+        self.timeout_seconds = timeout_seconds
+        self.max_tool_calls = max_tool_calls
+
+    async def investigate(
+        self, context: InvestigationContext, execute_tool: ExecuteTool
+    ) -> AIInvestigationResponse:
+        incident = context.incident
+        anomaly = context.anomaly
+        user_payload = {
+            "incident_id": incident.incident_id,
+            "title": incident.title,
+            "severity": incident.severity.value,
+            "anomaly": anomaly.model_dump(mode="json"),
+            "evidence": [
+                {
+                    "evidence_id": item.evidence_id,
+                    "evidence_type": item.evidence_type,
+                    "summary": item.summary,
+                    "payload": item.payload,
+                }
+                for item in context.package.evidence
+            ],
+            "quality_warnings": context.package.quality_warnings,
+        }
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(user_payload)},
+        ]
+        client = httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=self.timeout_seconds,
+            transport=self._transport,
+            headers={"Authorization": f"Bearer {self.api_key}"},
+        )
+        try:
+            tool_calls_made = 0
+            for _step in range(self.max_tool_calls + 1):
+                parsed = await self._chat_json(client, messages)
+                if parsed is None:
+                    return _abstention(
+                        incident.incident_id, "Model returned invalid structured output."
+                    )
+                tool_call = parsed.get("tool_call")
+                if tool_call is not None and tool_calls_made >= self.max_tool_calls:
+                    return _abstention(
+                        incident.incident_id, "Tool budget exhausted without a final response."
+                    )
+                if tool_call is None:
+                    try:
+                        return AIInvestigationResponse.model_validate(parsed)
+                    except Exception:
+                        return _abstention(
+                            incident.incident_id, "Model response failed schema validation."
+                        )
+                try:
+                    request = ToolRequest.model_validate(tool_call)
+                    result = await execute_tool(request)
+                    tool_calls_made += 1
+                    observation: dict[str, Any] = {
+                        "tool_result": result.model_dump(mode="json"),
+                    }
+                except Exception as exc:
+                    observation = {"tool_error": f"{type(exc).__name__}: {exc}"}
+                messages.append({"role": "user", "content": json.dumps(observation)})
+            return _abstention(
+                incident.incident_id, "Tool budget exhausted without a final response."
+            )
+        finally:
+            await client.aclose()
+
+    async def _chat_json(
+        self, client: httpx.AsyncClient, messages: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        response = await client.post(
+            "/chat/completions",
+            json={
+                "model": self.model,
+                "messages": messages,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        content = payload["choices"][0]["message"]["content"]
+        try:
+            parsed = json.loads(content)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+
+def build_investigator(settings: "Settings") -> Investigator:
+    """Select the LLM investigator when configured, else the template."""
+
+    if settings.ai_api_key and settings.ai_model:
+        return LlmInvestigator(
+            api_key=settings.ai_api_key,
+            model=settings.ai_model,
+            base_url=settings.ai_base_url,
+        )
+    return TemplateInvestigator()
