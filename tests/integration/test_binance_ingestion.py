@@ -904,3 +904,46 @@ def test_feature_cli_main_parses_quality_only(monkeypatch) -> None:
         assert seen["end"] == datetime(2026, 1, 3, tzinfo=UTC)
     finally:
         get_settings.cache_clear()
+
+
+def test_feature_loop_cycles_until_interrupted(monkeypatch, tmp_path) -> None:
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_features as features_module
+
+    monkeypatch.setenv(
+        "BLOCKPULSE_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'featloop.db'}"
+    )
+    monkeypatch.setenv("BLOCKPULSE_BINANCE_SYMBOLS_JSON", '["ETHUSDT"]')
+    get_settings.cache_clear()
+    outcomes: list = [0, RuntimeError("boom"), KeyboardInterrupt()]
+    calls = {"count": 0, "windows": []}
+
+    async def fake_run(symbols, interval, start, end, **kwargs):
+        calls["count"] += 1
+        calls["windows"].append(end - start)
+        outcome = outcomes[min(calls["count"] - 1, len(outcomes) - 1)]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    async def fake_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(features_module, "run", fake_run)
+    monkeypatch.setattr(features_module, "start_http_server", lambda *a, **k: None)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(features_module.run_forever())
+        assert calls["count"] == 3
+        assert calls["windows"] == [timedelta(days=2)] * 3
+
+        async def fake_forever() -> None:
+            return None
+
+        monkeypatch.setattr(features_module, "run_forever", fake_forever)
+        with pytest.raises(SystemExit) as excinfo:
+            features_module.worker_main()
+        assert excinfo.value.code in (0, None)
+    finally:
+        get_settings.cache_clear()

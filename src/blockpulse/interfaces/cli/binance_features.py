@@ -5,11 +5,24 @@ import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
 
+from prometheus_client.exposition import start_http_server
+
 from blockpulse.infrastructure.config.settings import get_settings
 from blockpulse.infrastructure.database.repositories import Database
 from blockpulse.infrastructure.observability import MetricsRegistry
 from blockpulse.market_data.application.service import CandleFeatureService
 from blockpulse.shared.time import interval_delta
+
+
+def _configured_symbols() -> list[str]:
+    symbols = json.loads(get_settings().binance_symbols_json)
+    if (
+        not isinstance(symbols, list)
+        or not symbols
+        or not all(isinstance(symbol, str) and symbol.strip() for symbol in symbols)
+    ):
+        raise RuntimeError("configure at least one Binance symbol")
+    return symbols
 
 
 async def run(
@@ -20,18 +33,21 @@ async def run(
     *,
     quality_only: bool = False,
     now: datetime | None = None,
+    database: Database | None = None,
+    metrics: MetricsRegistry | None = None,
 ) -> int:
     """Assess (and optionally feature-build) stored candles per symbol."""
 
     settings = get_settings()
     interval_delta(interval)  # fail fast on unsupported interval notation
-    database = Database(settings.database_url)
-    await database.create_schema()
-    metrics = MetricsRegistry()
+    own_database = database is None
+    db = database or Database(settings.database_url)
+    await db.create_schema()
+    metrics = metrics or MetricsRegistry()
     service = CandleFeatureService(metrics=metrics)
     checked_at = now or datetime.now(UTC)
     try:
-        async with database.sessions() as session:
+        async with db.sessions() as session:
             for symbol in symbols:
                 normalized = symbol.upper()
                 if quality_only:
@@ -45,7 +61,8 @@ async def run(
                     )
                     print(
                         f"symbol={normalized} interval={interval} quality_only=True "
-                        f"valid={report.valid} issues={','.join(report.issues) or 'none'}"
+                        f"valid={report.valid} issues={','.join(report.issues) or 'none'}",
+                        flush=True,
                     )
                 else:
                     result = await service.build_and_store(
@@ -61,12 +78,52 @@ async def run(
                         f"symbol={normalized} interval={interval} "
                         f"candles={result.candles_seen} "
                         f"features_written={result.features_written} "
-                        f"valid={report.valid} issues={','.join(report.issues) or 'none'}"
+                        f"valid={report.valid} issues={','.join(report.issues) or 'none'}",
+                        flush=True,
                     )
                 metrics.set_data_quality(f"binance:{normalized}:{interval}", report.valid)
         return 0
     finally:
+        if own_database:
+            await db.close()
+
+
+async def run_forever() -> None:
+    """Periodically build features for a trailing window of stored candles.
+
+    Each cycle covers ``feature_build_window_days`` ending now; the builder
+    is idempotent, so overlapping windows only write newly closed candles.
+    """
+
+    settings = get_settings()
+    metrics = MetricsRegistry()
+    start_http_server(settings.metrics_port, registry=metrics.registry)
+    database = Database(settings.database_url)
+    await database.create_schema()
+    interval = settings.binance_interval
+    try:
+        while True:
+            try:
+                checked_at = datetime.now(UTC)
+                start = checked_at - timedelta(days=settings.feature_build_window_days)
+                await run(
+                    _configured_symbols(),
+                    interval,
+                    start,
+                    checked_at,
+                    now=checked_at,
+                    database=database,
+                    metrics=metrics,
+                )
+            except Exception as exc:  # keep the worker alive; next cycle retries
+                print(f"feature_build_cycle_failed={type(exc).__name__}: {exc}", flush=True)
+            await asyncio.sleep(settings.feature_build_interval_seconds)
+    finally:
         await database.close()
+
+
+def worker_main() -> None:
+    raise SystemExit(asyncio.run(run_forever()))
 
 
 def main() -> None:

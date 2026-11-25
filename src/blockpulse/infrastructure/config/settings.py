@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     detection_poll_seconds: float = Field(default=60, gt=0)
     detector_train_candles: int = Field(default=1_500, ge=2)
     detector_calibration_candles: int = Field(default=500, ge=1)
+    feature_build_interval_seconds: float = Field(default=3_600, gt=0)
+    feature_build_window_days: int = Field(default=2, ge=0)
 
 
 @lru_cache(maxsize=1)

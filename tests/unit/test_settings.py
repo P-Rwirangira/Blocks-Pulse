@@ -26,6 +26,14 @@ def test_detection_settings_defaults_and_overrides(monkeypatch) -> None:
     assert overridden.detector_train_candles == 300
 
 
+def test_feature_build_loop_settings_defaults(monkeypatch) -> None:
+    settings = Settings(_env_file=None)
+    assert settings.feature_build_interval_seconds == 3600
+    assert settings.feature_build_window_days == 2
+    monkeypatch.setenv("BLOCKPULSE_FEATURE_BUILD_INTERVAL_SECONDS", "600")
+    assert Settings(_env_file=None).feature_build_interval_seconds == 600
+
+
 def test_settings_parse_phase8_environment_values(monkeypatch) -> None:
     monkeypatch.setenv("BLOCKPULSE_COLLECTOR_ENABLED", "false")
     monkeypatch.setenv("BLOCKPULSE_REPLAY_START_DATE", "2026-09-07")
