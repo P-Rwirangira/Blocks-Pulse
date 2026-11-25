@@ -87,6 +87,12 @@ walk-forward folds with embargo, alpha selected on validation folds by an
 alerts/day budget, a data-verified known-event study, per-feature PSI
 drift, and a pinned dataset manifest behind every number in
 `docs/RESULTS.md` / `docs/MODEL_CARD.md`.
+Phase 5 adds grounded AI investigation: `POST /api/v1/incidents/{id}/investigate`
+runs a bounded investigator (deterministic template by default, optional
+OpenAI-compatible LLM) over validated read-only database tools; every number
+in a claim is verified against cited evidence, quality warnings cap
+confidence, root-cause language is rejected, and failures abstain — with a
+22-case golden eval set (`docs/ai_eval_cases.json`) guarding the boundary in CI.
 Phase 5 now provides the first end-to-end ML foundation: traceable features,
 deterministic baselines, a seeded multivariate detector, persisted anomaly scores,
 and time-aware evaluation records. Phase 6 now adds deterministic incident

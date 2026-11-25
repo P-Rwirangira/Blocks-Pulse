@@ -46,18 +46,64 @@ anomaly scores, feature snapshots, quality warnings, detector metadata, and
 explicit unknowns. Package and evidence IDs are deterministic, so a replay can
 produce the same investigation input.
 
-## AI safety boundary
+## AI safety boundary (v2)
 
-The AI layer receives package data through `ReadOnlyToolRegistry`. It cannot issue
-SQL or mutate repositories. Each material claim must cite package evidence. A
-numeric claim must match a cited `value` or `score`, and responses must disclose
-quality warnings. An accepted response is marked `grounded=True`; this flag is a
+`IncidentInvestigationService` builds the evidence package, then runs a
+bounded investigator (max 4 tool calls) whose only database access is
+through validated read-only tools. It cannot issue SQL or mutate
+repositories: tool arguments are pydantic-validated per tool (bounded
+windows/limits), and every tool result that carries new numbers is appended
+to the package as typed evidence so claims can cite — and be verified
+against — it.
+
+Tools: `incident.summary`, `incident.evidence` (package views) and the
+database tools `market.window_summary`, `market.candles`, `features.latest`,
+`detector.evidence`, `quality.status`.
+
+The validator (`AIResponseValidator`, v2) rejects a response when:
+
+- a claim cites evidence outside the package;
+- any standalone number in claim text (dates and unit tokens like `1h`
+  excluded; percent forms also match their fraction payload) fails to match
+  a numeric value in the cited payloads, including the explicit
+  `numeric_value` field;
+- root-cause accusation language appears (manipulation/fraud/insider
+  trading/proof of/deliberately, …) in claims, summary, or explanations;
+- the package has quality warnings and the response either omits unknowns
+  or exceeds the confidence cap of 0.5.
+
+A claim-free response is a valid **abstention** only when it states what is
+unknown. Accepted responses are marked `grounded=True`; this flag is a
 validation result, not a claim that the explanation proves root cause.
+Investigation failures (invalid model output, exhausted tool budget,
+validation rejection) return an explicit abstention, never a fabricated
+answer.
 
-`AIInteractionAudit` stores only a prompt hash, model version, tool names, latency,
-validation state, incident ID, and timestamp. Prompt contents and secrets are not
-stored. `AIValidationEvaluator` runs deterministic regression cases for valid
-citations, missing evidence, quality disclosure, and unsupported numeric claims.
+`AIInteractionAudit` stores only a prompt hash, model version, tool names,
+latency, validation state, incident ID, and timestamp. Prompt contents and
+secrets are not stored. The golden regression set in
+`docs/ai_eval_cases.json` (22 cases: grounded, hallucinated-numeric,
+root-cause, cap/disclosure, abstention, citation attacks) runs through
+`AIValidationEvaluator` in CI via `load_validation_cases`.
+
+## Investigator providers
+
+- **Template investigator (default):** deterministic, offline, no key
+  required. Calls `incident.summary`, `detector.evidence`,
+  `features.latest`, and `market.window_summary` (±48 h) and composes only
+  factual claims with exact payload numbers. This is what CI and the demo
+  use.
+- **LLM investigator:** OpenAI-compatible chat completions
+  (`BLOCKPULSE_AI_API_KEY`, `BLOCKPULSE_AI_MODEL`,
+  `BLOCKPULSE_AI_BASE_URL`) with strict JSON output and a bounded tool
+  loop owned by our code. Invalid JSON/tool calls degrade to abstention.
+
+## Configuration
+
+- `BLOCKPULSE_AI_API_KEY`, `BLOCKPULSE_AI_MODEL`, `BLOCKPULSE_AI_BASE_URL`
+  select the LLM investigator; unset model/key falls back to the template.
+- `BLOCKPULSE_INVESTIGATION_API_KEY`: when set, `POST .../investigate`
+  requires a matching `X-API-Key` header; unset allows local/dev calls.
 
 ## API surface
 
@@ -66,6 +112,7 @@ citations, missing evidence, quality disclosure, and unsupported numeric claims.
 - `GET /api/v1/incidents/{incident_id}/evidence` returns typed evidence.
 - `GET /api/v1/incidents/{incident_id}/timeline` returns status history.
 - `POST /api/v1/incidents/{incident_id}/transition` applies one validated status change.
+- `POST /api/v1/incidents/{incident_id}/investigate` runs a grounded investigation and returns the validated response or an explicit abstention (404 for unknown incidents; optional `X-API-Key` auth, see Configuration).
 
 The incident tables are introduced by migration `0009_incidents`; privacy-safe AI
 audit records are introduced by migration `0010_ai_interaction_audits`. Both are
@@ -78,4 +125,10 @@ Run `python -m pytest tests -q`. The suite covers deterministic grouping and tim
 windows, transition rejection, API lifecycle behavior, evidence idempotency,
 market-data evidence, package quality warnings, allow-listed tools, unsupported
 evidence references, unsupported numerical AI claims, AI audit persistence, and
-SQLite migration rollback.
+SQLite migration rollback. Phase 5 adds deterministic coverage for the database
+investigation tools (argument bounds, window summaries new numbers), the template
+investigator end-to-end (grounded claims + audit row), the LLM investigator's
+bounded tool loop against a mock transport (invalid JSON and budget exhaustion
+become abstentions), the investigate endpoint's auth behavior, and the 22-case
+golden validation set in `docs/ai_eval_cases.json` — all offline, no provider key
+required.
