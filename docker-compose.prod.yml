@@ -1,0 +1,63 @@
+# Production overrides: stronger secrets, closed ports, resource limits.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Required environment (never commit real values):
+#   POSTGRES_PASSWORD, GRAFANA_ADMIN_PASSWORD
+# Put a reverse proxy (e.g. Caddy) on the host in front of the localhost-bound
+# API/Grafana ports; Postgres and Prometheus stay off the public network.
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
+    ports: !override []
+
+  migrate:
+    environment:
+      BLOCKPULSE_DATABASE_URL: "postgresql+psycopg://blockpulse:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/blockpulse"
+
+  blockpulse:
+    environment:
+      BLOCKPULSE_DATABASE_URL: "postgresql+psycopg://blockpulse:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/blockpulse"
+      BLOCKPULSE_ENVIRONMENT: production
+    ports: !override ["127.0.0.1:8000:8000"]
+    mem_limit: 256m
+    cpus: 0.5
+
+  blockpulse-collector:
+    environment:
+      BLOCKPULSE_DATABASE_URL: "postgresql+psycopg://blockpulse:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/blockpulse"
+      BLOCKPULSE_ENVIRONMENT: production
+    ports: !override []
+    mem_limit: 256m
+    cpus: 0.5
+
+  blockpulse-features:
+    environment:
+      BLOCKPULSE_DATABASE_URL: "postgresql+psycopg://blockpulse:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/blockpulse"
+      BLOCKPULSE_ENVIRONMENT: production
+    ports: !override []
+    mem_limit: 512m
+    cpus: 0.5
+
+  blockpulse-detector:
+    environment:
+      BLOCKPULSE_DATABASE_URL: "postgresql+psycopg://blockpulse:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/blockpulse"
+      BLOCKPULSE_ENVIRONMENT: production
+    ports: !override []
+    mem_limit: 512m
+    cpus: 0.5
+
+  prometheus:
+    ports: !override ["127.0.0.1:9090:9090"]
+    mem_limit: 512m
+    cpus: 0.5
+
+  grafana:
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set}"
+      # Public showcase: anonymous read-only (Viewer), no edit rights.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+    ports: !override ["127.0.0.1:3000:3000"]
+    mem_limit: 256m
+    cpus: 0.5
