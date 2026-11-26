@@ -1,0 +1,5 @@
+---
+title: "Model Card (summary)"
+---
+
+{{< include ../docs/MODEL_CARD.md >}}

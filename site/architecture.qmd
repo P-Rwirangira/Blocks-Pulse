@@ -1,0 +1,37 @@
+---
+title: "Architecture"
+---
+
+```{mermaid}
+flowchart LR
+    B[Binance Spot REST] --> C[Collector loop<br/>watermark cursor · upsert · quarantine]
+    C --> DB[(Postgres<br/>klines · cursors · quality)]
+    DB --> F[Feature builder<br/>quality gate · candle-v1 features]
+    F --> DB
+    DB --> D[Detector loop<br/>L1 integrity · L2 MAD/EWMA<br/>L3 conformal IsolationForest]
+    D --> DB2[(Postgres<br/>scores p_value · incidents · evidence)]
+    DB2 --> API[FastAPI<br/>markets · incidents · investigate]
+    API --> AI[Grounded AI investigation<br/>tools · validator · abstention]
+    DB --> G[Grafana / Prometheus<br/>freshness · alerts · drift]
+    DB2 --> G
+```
+
+## Design principles
+
+- **Measure first, detect second, explain only from verified records.**
+  Raw payloads are preserved; every feature, score, and AI claim traces to
+  stored evidence IDs.
+- **Idempotent everything:** deterministic IDs, watermark cursors, upserts
+  (forming candles refresh, final candles immutable), deduped incidents by
+  active fingerprint.
+- **No leakage:** features use past-only baselines; evaluation uses
+  walk-forward folds with a 168-candle embargo; alpha is selected on
+  validation folds only.
+- **Calibrated alerting:** conformal p-values turn detector scores into an
+  explicit false-alarm policy instead of an arbitrary threshold.
+- **AI cannot invent numbers:** bounded read-only tools, structured output,
+  numeric grounding against cited payloads, root-cause language rejected,
+  abstention as a first-class outcome.
+- **Real data only in evaluation:** manifests pin the exact dataset behind
+  every published number; known-event results are weak-label sanity
+  studies, never accuracy claims.

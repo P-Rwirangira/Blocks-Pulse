@@ -1,0 +1,17 @@
+---
+title: "Real-Data Evaluation Results"
+---
+
+{{< include ../docs/RESULTS.md >}}
+
+## Alerts per day by fold
+
+![Walk-forward alerts/day per fold against the 2/day budget](assets/alerts_by_fold.png)
+
+## Conformal calibration
+
+![Empirical P(p <= alpha) per fold against the nominal alpha](assets/calibration.png)
+
+## Feature drift (PSI)
+
+![Per-feature PSI between training reference and the final test window](assets/drift_psi.png)

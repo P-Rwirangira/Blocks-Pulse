@@ -1,0 +1,39 @@
+---
+title: "BlockPulse"
+subtitle: "Binance market-health, liquidity-proxy, anomaly-detection, and evidence-grounded AI investigation — evaluated on real data"
+---
+
+## The problem
+
+Market-data operators silently consume stale, gapped, or distorted candles;
+downstream dashboards and strategies act on bad data, and analysts lose hours
+assembling evidence by hand. BlockPulse closes that loop: incremental
+watermark collection, a data-quality gate, past-only microstructure
+features, calibrated anomaly detection, deduplicated incidents with
+evidence, and AI explanations that must cite verified numbers — or abstain.
+
+## Headline results (real data, see [Results](results.qmd))
+
+- **26,976 real 1h candles per symbol** (ETHUSDT + BTCUSDT, 2023-11-18 → 2026-12-15), pinned by dataset-manifest hashes
+- **35 walk-forward folds/symbol** with embargo; alpha selected on validation folds by an alerts/day budget
+- **4/4 documented stress events** verified in-data and detected (2024-08-05 selloff, 2025-10-10 flash crash, …)
+- Drift published honestly: 4/12 (ETH) and 6/12 (BTC) features significant in the final window
+
+![Incident replay: ETHUSDT around the 2024-08-05 selloff, with detector alerts](assets/incident_replay.png)
+
+## How it works
+
+Binance REST klines → watermark collector (idempotent upserts, quarantine
+for malformed rows) → quality gate → `candle-v1` features (log returns,
+realized volatility, robust volume z-scores, taker imbalance, Amihud
+illiquidity proxy) → layered detectors (data-integrity rules, robust MAD,
+EWMA change-point, conformal-calibrated IsolationForest) → deduplicated
+incidents with evidence packages → grounded AI investigation that cites
+evidence or abstains.
+
+## Explore
+
+- [Real-data results](results.qmd) — folds, alpha sweep, calibration, drift, known-event study
+- [Architecture](architecture.qmd) — system design and data flow
+- [Model card](model-card.qmd) — intended use, limitations, failure modes
+- Source code: <https://github.com/P-Rwirangira/Blocks-Pulse>

@@ -1,0 +1,24 @@
+project:
+  type: website
+  output-dir: _site
+
+website:
+  title: "BlockPulse — Binance Market-Health & Anomaly Intelligence"
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - href: results.qmd
+        text: Real-Data Results
+      - href: architecture.qmd
+        text: Architecture
+      - href: model-card.qmd
+        text: Model Card
+  page-footer:
+    right: "Real Binance data · No synthetic evaluation data"
+
+format:
+  html:
+    theme: [flatly]
+    toc: true
+    toc-depth: 2
