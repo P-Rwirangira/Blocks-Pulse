@@ -1,0 +1,1 @@
+"""BlockPulse showcase app package."""
