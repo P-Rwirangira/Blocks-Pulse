@@ -426,3 +426,22 @@ def render_results_report(
             )
         lines.append("")
     return "\n".join(lines)
+
+
+def evaluation_to_dict(
+    results: Sequence[tuple[str, SymbolEvaluation]],
+    *,
+    interval: str,
+    generated_at: datetime,
+) -> dict:
+    """Serialize symbol evaluations to plain JSON-ready dictionaries."""
+
+    from dataclasses import asdict
+
+    return {
+        "generated_at": ensure_utc(generated_at).isoformat(),
+        "interval": interval,
+        "symbols": {
+            symbol: asdict(evaluation) for symbol, evaluation in results
+        },
+    }

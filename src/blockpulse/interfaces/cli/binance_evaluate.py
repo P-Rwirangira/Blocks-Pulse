@@ -188,6 +188,7 @@ async def run(
     *,
     alpha: float | None = None,
     output_path: str | None = None,
+    json_output: str | None = None,
     now: datetime | None = None,
 ) -> int:
     """Evaluate every symbol and optionally write a RESULTS.md report."""
@@ -218,6 +219,13 @@ async def run(
             with open(output_path, "w", encoding="utf-8") as handle:
                 handle.write(report)
             print(f"wrote={output_path}", flush=True)
+        if json_output is not None:
+            from blockpulse.market_data.application.evaluation import evaluation_to_dict
+
+            payload = evaluation_to_dict(results, interval=interval, generated_at=checked_at)
+            with open(json_output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+            print(f"wrote_json={json_output}", flush=True)
         return 0
     finally:
         await database.close()
@@ -233,6 +241,7 @@ def main() -> None:
     parser.add_argument("--end-date", default=date.today().isoformat())
     parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--output", default=None, help="write a RESULTS.md report to this path")
+    parser.add_argument("--json-output", default=None, help="write evaluation JSON to this path")
     args = parser.parse_args()
     symbols = args.symbols or configured
     if not symbols or not all(isinstance(symbol, str) and symbol.strip() for symbol in symbols):
@@ -243,7 +252,15 @@ def main() -> None:
     )
     raise SystemExit(
         asyncio.run(
-            run(symbols, args.interval, start, end, alpha=args.alpha, output_path=args.output)
+            run(
+                symbols,
+                args.interval,
+                start,
+                end,
+                alpha=args.alpha,
+                output_path=args.output,
+                json_output=args.json_output,
+            )
         )
     )
 

@@ -243,3 +243,49 @@ def test_evaluate_main_parses_args(monkeypatch) -> None:
         assert seen["start"] == datetime(2026, 1, 1, tzinfo=UTC)
     finally:
         get_settings.cache_clear()
+
+
+def test_evaluate_cli_writes_json_output(monkeypatch, tmp_path) -> None:
+    import json as json_module
+
+    from blockpulse.infrastructure.config.settings import get_settings
+    from blockpulse.interfaces.cli import binance_evaluate as evaluate_module
+    from blockpulse.market_data.application.service import CandleFeatureService
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'eval_json.db'}"
+    monkeypatch.setenv("BLOCKPULSE_DATABASE_URL", url)
+    monkeypatch.setenv("BLOCKPULSE_DETECTOR_TRAIN_CANDLES", "300")
+    monkeypatch.setenv("BLOCKPULSE_DETECTOR_CALIBRATION_CANDLES", "100")
+    get_settings.cache_clear()
+    start = datetime(2026, 11, 18, tzinfo=UTC)
+    end = start + timedelta(hours=1300)
+    output = tmp_path / "evaluation.json"
+
+    async def seed() -> None:
+        database = Database(url)
+        await database.create_schema()
+        try:
+            async with database.sessions() as session:
+                await BinanceKlineRepository(session).upsert_many(_seed_candles())
+                await CandleFeatureService().build_and_store(
+                    session, "ETHUSDT", "1h", start=start, end=end, now=end
+                )
+        finally:
+            await database.close()
+
+    try:
+        asyncio.run(seed())
+        code = asyncio.run(
+            evaluate_module.run(
+                ["ETHUSDT"], "1h", start, end,
+                alpha=0.05, json_output=str(output), now=end,
+            )
+        )
+        assert code == 0
+        payload = json_module.loads(output.read_text(encoding="utf-8"))
+        symbol_data = payload["symbols"]["ETHUSDT"]
+        assert symbol_data["row_count"] == 1300
+        assert symbol_data["folds"]
+        assert symbol_data["chosen_alpha"] == 0.05
+    finally:
+        get_settings.cache_clear()
