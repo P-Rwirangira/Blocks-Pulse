@@ -30,7 +30,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install package
-        run: python -m pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev,showcase]"
       - name: Lint active packages
         run: >-
           ruff check
