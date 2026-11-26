@@ -1,0 +1,67 @@
+groups:
+  - name: blockpulse
+    rules:
+      - alert: BinanceFreshnessLagHigh
+        expr: blockpulse_binance_freshness_lag_seconds > 7200
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Binance freshness lag is above 2 hours"
+          description: "The newest complete candle is more than 2 hours behind on at least one symbol; check the collector and Binance reachability."
+      - alert: BinanceCollectionFailuresHigh
+        expr: rate(blockpulse_binance_collection_failures_total[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Binance collection is failing repeatedly"
+          description: "Collection cycles are failing at more than 0.05/s over 5 minutes; check collector logs and Binance rate-limit (429/418) status."
+      - alert: BinanceQuarantineSpike
+        expr: sum(rate(blockpulse_binance_quarantined_total[5m])) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rejected Binance rows are spiking"
+          description: "Quarantined kline rows indicate malformed or changed upstream payloads; inspect blockpulse_binance_quarantined_total by reason."
+      - alert: CollectorDown
+        expr: up{job="blockpulse-collector"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Collector is down"
+          description: "Prometheus cannot scrape the collector metrics endpoint for 5 minutes."
+      - alert: DetectorDown
+        expr: up{job="blockpulse-detector"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Detector is down"
+          description: "Prometheus cannot scrape the detector metrics endpoint for 5 minutes; new candles are not being scored."
+      - alert: FeaturesDown
+        expr: up{job="blockpulse-features"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Feature builder is down"
+          description: "Prometheus cannot scrape the feature builder metrics endpoint for 5 minutes; detection will stall once snapshots go stale."
+      - alert: ApiHighErrorRate
+        expr: sum(rate(blockpulse_http_requests_total{status=~"5.."}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API is returning 5xx responses"
+          description: "The API 5xx rate exceeds 0.05/s over 5 minutes; check API logs and database readiness."
+      - alert: AnomalyRateBurningBudget
+        expr: sum(rate(blockpulse_anomalies_total[1h])) * 3600 > 10
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Anomaly rate is burning the alert budget"
+          description: "More than 10 anomalies/hour sustained for 30 minutes suggests regime shift or detector miscalibration; check Grafana ML Anomalies and drift."
