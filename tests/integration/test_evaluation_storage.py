@@ -209,7 +209,15 @@ def test_evaluate_main_parses_args(monkeypatch) -> None:
     seen: dict = {}
 
     async def fake_run(
-        symbols, interval, start_time, end_time, *, alpha=None, output_path=None, now=None
+        symbols,
+        interval,
+        start_time,
+        end_time,
+        *,
+        alpha=None,
+        output_path=None,
+        json_output=None,
+        now=None,
     ):
         seen.update(
             symbols=symbols, alpha=alpha, output=output_path, start=start_time, end=end_time
