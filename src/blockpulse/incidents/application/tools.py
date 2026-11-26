@@ -74,7 +74,9 @@ def package_tool_registry(package: EvidencePackage) -> ReadOnlyToolRegistry:
         evidence_id = arguments.get("evidence_id")
         if not isinstance(evidence_id, str) or not evidence_id:
             raise ValueError("incident.evidence requires a non-empty evidence_id")
-        selected = next((item for item in package.evidence if item.evidence_id == evidence_id), None)
+        selected = next(
+            (item for item in package.evidence if item.evidence_id == evidence_id), None
+        )
         if selected is None:
             raise ValueError("Evidence ID is not present in this package")
         return ToolResult(

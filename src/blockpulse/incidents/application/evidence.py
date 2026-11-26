@@ -1,8 +1,8 @@
 """Evidence package assembly for incident investigations."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from hashlib import sha256
-from typing import Sequence
 
 from blockpulse.domain.models import (
     AnomalyScore,
@@ -34,18 +34,25 @@ class EvidencePackageBuilder:
                 evidence_type="anomaly_score",
                 source_id=anomaly.anomaly_id,
                 observed_at=anomaly.detected_at,
-                summary=(f"{anomaly.detector_name} scored {anomaly.score:.3f} with drivers: "
-                         f"{', '.join(anomaly.drivers)}"),
+                summary=(
+                    f"{anomaly.detector_name} scored {anomaly.score:.3f} with drivers: "
+                    f"{', '.join(anomaly.drivers)}"
+                ),
                 payload=anomaly.model_dump(mode="json"),
             )
         ]
         warnings: list[str] = list(quality_warnings)
-        for feature in sorted(features, key=lambda item: (item.measured_at, item.feature_id)):
+        ordered_features = sorted(
+            features, key=lambda item: (item.measured_at, item.feature_id)
+        )
+        for feature in ordered_features:
             if feature.quality_status != "valid":
                 warnings.append(f"Feature {feature.feature_id} is {feature.quality_status}.")
             evidence.append(
                 IncidentEvidence(
-                    evidence_id=self._evidence_id(incident.incident_id, "feature", feature.feature_id),
+                    evidence_id=self._evidence_id(
+                        incident.incident_id, "feature", feature.feature_id
+                    ),
                     incident_id=incident.incident_id,
                     evidence_type="feature_snapshot",
                     source_id=feature.feature_id,
@@ -56,7 +63,10 @@ class EvidencePackageBuilder:
             )
         if not features:
             warnings.append("No feature snapshots were available for this incident.")
-        for observation in sorted(observations, key=lambda item: (item.observed_at, item.endpoint_name)):
+        ordered_observations = sorted(
+            observations, key=lambda item: (item.observed_at, item.endpoint_name)
+        )
+        for observation in ordered_observations:
             source_id = self._observation_id(observation)
             evidence.append(
                 IncidentEvidence(
@@ -65,8 +75,11 @@ class EvidencePackageBuilder:
                     evidence_type="rpc_observation",
                     source_id=source_id,
                     observed_at=observation.observed_at,
-                    summary=(f"{observation.endpoint_name} {'succeeded' if observation.success else 'failed'} "
-                             f"in {observation.latency_ms}ms"),
+                    summary=(
+                        f"{observation.endpoint_name} "
+                        f"{'succeeded' if observation.success else 'failed'} "
+                        f"in {observation.latency_ms}ms"
+                    ),
                     payload=observation.model_dump(mode="json"),
                 )
             )
