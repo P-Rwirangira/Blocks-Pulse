@@ -1,8 +1,33 @@
 # BlockPulse
 
-BlockPulse is a Binance Spot market-health, liquidity-proxy, anomaly-detection, and evidence-grounded AI investigation platform.
+[![CI](https://github.com/P-Rwirangira/Blocks-Pulse/actions/workflows/ci.yml/badge.svg)](https://github.com/P-Rwirangira/Blocks-Pulse/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/Python-3.12-blue)
+![Tests](https://img.shields.io/badge/tests-206%20collected-brightgreen)
 
-The current repository begins with the expanded product prototype and the engineering rules that will guide the implementation. The MVP intentionally excludes profitability, trade execution, bridges, and autonomous actions.
+**Binance market-health, liquidity-proxy, anomaly-detection, and
+evidence-grounded AI investigation — evaluated on real data, end to end.**
+
+![Incident replay: ETHUSDT around the 2024-08-05 selloff](docs/assets/incident_replay.png)
+
+| Proof | Numbers (real Binance data) |
+|---|---|
+| Dataset | 26,976 real 1h candles × 2 symbols (2023-11-18 → 2026-12-15), pinned by manifest hashes |
+| Evaluation | 35 walk-forward folds/symbol with embargo; α selected on validation folds (alerts/day ≤2 at α=0.05) |
+| Known events | 4/4 documented stress windows verified in-data **and detected** on both symbols |
+| Calibration | Empirical P(p≤α) published per fold vs nominal α — see `docs/RESULTS.md` |
+| Engineering | 206 tests (Postgres migrations in CI), idempotent watermark pipelines, Docker Compose runtime |
+
+🌐 **Live showcase:** [p-rwirangira.github.io/Blocks-Pulse](https://p-rwirangira.github.io/Blocks-Pulse/) ·
+📄 [Results](docs/RESULTS.md) · 🧾 [Model Card](docs/MODEL_CARD.md) · 🎛️ [Showcase guide](docs/SHOWCASE.md)
+
+Skills this project demonstrates — **Software engineering:** distributed pipeline
+design, idempotent upserts/cursors, migrations, observability ·
+**Data engineering:** watermarking, quarantine, quality gates, lineage hashes ·
+**Data science:** leakage-safe features, walk-forward protocol, weak-label event studies ·
+**ML engineering:** conformal calibration, drift (PSI), alert-budget policy ·
+**AI engineering:** bounded tool-use, numeric grounding validation, abstention-first design.
+
+The MVP intentionally excludes profitability, trade execution, bridges, and autonomous actions.
 
 ## Phase 1 status
 
